@@ -1,0 +1,9 @@
+import antfu from '@antfu/eslint-config'
+
+export default antfu({
+  vue: true,
+  typescript: true,
+  unocss: true,
+  pnpm: false,
+  ignores: ['src-tauri/**', 'dist/**', '.github/**'],
+})

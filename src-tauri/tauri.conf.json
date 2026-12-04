@@ -13,8 +13,12 @@
     "windows": [
       {
         "title": "WSLForward",
-        "width": 1000,
-        "height": 700
+        "width": 1120,
+        "height": 740,
+        "minWidth": 860,
+        "minHeight": 580,
+        "center": true,
+        "decorations": false
       }
     ],
     "security": {

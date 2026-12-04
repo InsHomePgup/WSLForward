@@ -1,0 +1,206 @@
+<script setup lang="ts">
+import type { NavTab } from '../types'
+import { useClipboard } from '@vueuse/core'
+import { computed } from 'vue'
+import { useForwardStore } from '../composables/useForwardStore'
+import { formatMsg, useI18n } from '../i18n'
+
+const emit = defineEmits<{
+  (e: 'openAddRule'): void
+}>()
+
+const { t } = useI18n()
+const store = useForwardStore()
+const { copy, copied } = useClipboard({ copiedDuring: 1800 })
+
+const navItems = computed<{
+  id: NavTab
+  label: string
+  icon: string
+  badge?: number
+  badgeDanger?: boolean
+}[]>(() => [
+  {
+    id: 'rules',
+    label: t.value.navRules,
+    icon: 'i-material-symbols-swap-horiz-rounded',
+    badge: store.rules.value.length,
+  },
+  {
+    id: 'wsl',
+    label: t.value.navWslPorts,
+    icon: 'i-material-symbols-dns-rounded',
+    badge: store.wslPorts.value.length,
+  },
+  {
+    id: 'docker',
+    label: t.value.navDocker,
+    icon: 'i-material-symbols-deployed-code-rounded',
+    badge: store.dockerContainers.value.length,
+  },
+  {
+    id: 'console',
+    label: t.value.navConsole,
+    icon: 'i-material-symbols-terminal-rounded',
+    badge: store.errorCount.value > 0
+      ? store.errorCount.value
+      : undefined,
+    badgeDanger: store.errorCount.value > 0,
+  },
+])
+
+function copyWslIp() {
+  if (store.wslIp.value.trim())
+    copy(store.wslIp.value.trim())
+}
+</script>
+
+<template>
+  <aside class="px-3 pb-3 pt-1 bg-md-surface-low flex shrink-0 flex-col gap-3 w-60 select-none">
+    <button
+      type="button"
+      :disabled="!store.adminStatus.value"
+      class="text-[13px] text-md-on-secondary-container font-medium px-4 rounded-2xl bg-md-secondary-container flex gap-3 h-12 w-full cursor-pointer shadow-sm transition-all items-center disabled:opacity-45 disabled:pointer-events-none hover:shadow-md active:scale-99 hover:brightness-97"
+      @click="emit('openAddRule')"
+    >
+      <span class="i-material-symbols-add-rounded text-xl" />
+      <span>{{ t.newRule }}</span>
+    </button>
+
+    <nav class="flex flex-col gap-1">
+      <button
+        v-for="item in navItems"
+        :key="item.id"
+        type="button"
+        class="text-[13px] font-medium px-3.5 rounded-full flex gap-3 h-10 w-full cursor-pointer transition-colors items-center"
+        :class="store.activeNav.value === item.id
+          ? 'bg-md-secondary-container text-md-on-secondary-container'
+          : 'text-md-on-surface-variant hover:bg-md-on-surface/6 hover:text-md-on-surface'"
+        @click="store.activeNav.value = item.id"
+      >
+        <span :class="item.icon" class="text-[19px] shrink-0" />
+        <span class="text-left flex-1 truncate">{{ item.label }}</span>
+        <span
+          v-if="item.badge !== undefined"
+          class="text-[11px] font-semibold px-2 py-0.5 rounded-full tabular-nums"
+          :class="item.badgeDanger
+            ? 'bg-md-error text-md-on-primary'
+            : store.activeNav.value === item.id
+              ? 'bg-md-primary/14 text-md-on-secondary-container'
+              : 'bg-md-surface-high text-md-on-surface-variant'"
+        >
+          {{ item.badge }}
+        </span>
+      </button>
+    </nav>
+
+    <div class="flex-1" />
+
+    <div class="p-3 m3-card flex flex-col gap-2.5">
+      <div class="flex gap-1 items-center justify-between">
+        <div class="flex gap-2 min-w-0 items-center">
+          <span
+            class="rounded-full shrink-0 h-2 w-2"
+            :class="store.wslIp.value ? 'bg-md-success' : 'bg-md-warning'"
+          />
+          <span class="text-[11px] text-md-on-surface-variant tracking-wide font-semibold truncate uppercase">
+            {{ t.wslIp }}
+          </span>
+        </div>
+
+        <div class="flex gap-0.5 items-center">
+          <button
+            v-if="store.wslIp.value"
+            type="button"
+            class="m3-icon-btn h-7 w-7"
+            :title="copied ? t.copied : t.copyIp"
+            @click="copyWslIp"
+          >
+            <span
+              class="text-[15px]"
+              :class="copied ? 'i-material-symbols-check-rounded text-md-success' : 'i-material-symbols-content-copy-rounded'"
+            />
+          </button>
+
+          <button
+            type="button"
+            class="m3-icon-btn h-7 w-7"
+            :title="t.detect"
+            :disabled="store.isBusy('detectIp')"
+            @click="store.detectIp(true)"
+          >
+            <span
+              class="i-material-symbols-my-location-rounded text-[15px]"
+              :class="store.isBusy('detectIp') ? 'animate-spin text-md-primary' : ''"
+            />
+          </button>
+        </div>
+      </div>
+
+      <input
+        v-model="store.wslIp.value"
+        placeholder="172.x.x.x"
+        class="m3-input text-[12px] font-mono h-8 w-full"
+      >
+
+      <button
+        v-if="store.outdatedRules.value.length > 0"
+        type="button"
+        :disabled="!store.adminStatus.value || store.isBusy('syncAll')"
+        class="text-[11px] text-md-on-warning-container font-semibold px-2.5 rounded-xl bg-md-warning-container flex gap-1.5 h-8 w-full cursor-pointer transition-all items-center justify-center disabled:opacity-45 disabled:pointer-events-none hover:brightness-97"
+        @click="store.syncRulesToWslIp()"
+      >
+        <span
+          class="text-[14px]"
+          :class="store.isBusy('syncAll') ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-sync-rounded'"
+        />
+        <span class="truncate">{{ formatMsg(t.syncAllRules, { n: store.outdatedRules.value.length }) }}</span>
+      </button>
+
+      <div
+        v-else-if="store.rules.value.length > 0 && store.wslIp.value"
+        class="text-[11px] text-md-success flex gap-1.5 items-center"
+      >
+        <span class="i-material-symbols-check-circle-rounded text-[14px]" />
+        <span class="truncate">{{ t.allSynced }}</span>
+      </div>
+    </div>
+
+    <div
+      v-if="store.adminStatus.value"
+      class="text-[12px] text-md-on-success-container font-medium px-3 py-2.5 rounded-2xl bg-md-success-container flex gap-2 items-center"
+    >
+      <span class="i-material-symbols-verified-user-rounded text-[17px] shrink-0" />
+      <span class="truncate">{{ t.adminBadge }}</span>
+    </div>
+
+    <div
+      v-else
+      class="text-md-on-warning-container p-3 rounded-2xl bg-md-warning-container flex flex-col gap-2"
+    >
+      <div class="text-[12px] font-semibold flex gap-2 items-center">
+        <span class="i-material-symbols-admin-panel-settings-rounded text-[17px] shrink-0" />
+        <span>{{ t.notAdminBadge }}</span>
+      </div>
+      <p class="text-[11px] leading-relaxed m-0 opacity-90">
+        {{ t.notAdminHint }}
+      </p>
+      <button
+        type="button"
+        :disabled="store.isBusy('restartAsAdmin')"
+        class="text-[11px] text-white font-semibold px-3 rounded-full bg-md-warning flex gap-1.5 h-8 w-full cursor-pointer transition-all items-center justify-center disabled:opacity-50 hover:brightness-105"
+        @click="store.restartAsAdmin()"
+      >
+        <span
+          v-if="store.isBusy('restartAsAdmin')"
+          class="i-material-symbols-progress-activity text-[14px] animate-spin"
+        />
+        <span
+          v-else
+          class="i-material-symbols-shield-rounded text-[14px]"
+        />
+        <span>{{ t.runAsAdmin }}</span>
+      </button>
+    </div>
+  </aside>
+</template>

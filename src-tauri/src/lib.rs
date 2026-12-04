@@ -59,6 +59,19 @@ pub struct AllData {
     pub debug_log: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SyncRuleTarget {
+    pub listen_addr: String,
+    pub listen_port: String,
+    pub connect_port: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SyncSummary {
+    pub updated: usize,
+    pub failed: Vec<String>,
+}
+
 // ── Subprocess helper ────────────────────────────────────────────────────────
 
 fn exec(args: &[&str]) -> Option<String> {
@@ -665,6 +678,59 @@ async fn forward_port(host_port: u16, wsl_ip: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn sync_rules_wsl_ip(rules: Vec<SyncRuleTarget>, new_ip: String) -> Result<SyncSummary, String> {
+    let ip = new_ip
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| "Invalid IPv4 address".to_string())?
+        .to_string();
+
+    let mut updated = 0usize;
+    let mut failed = Vec::new();
+
+    for rule in rules {
+        let la_arg = format!("listenaddress={}", rule.listen_addr);
+        let lp_arg = format!("listenport={}", rule.listen_port);
+        let ca_arg = format!("connectaddress={}", ip);
+        let cp_arg = format!("connectport={}", rule.connect_port);
+
+        let set_res = exec_checked(&[
+            "netsh",
+            "interface",
+            "portproxy",
+            "set",
+            "v4tov4",
+            &la_arg,
+            &lp_arg,
+            &ca_arg,
+            &cp_arg,
+        ]);
+
+        let final_res = match set_res {
+            Ok(()) => Ok(()),
+            Err(_) => exec_checked(&[
+                "netsh",
+                "interface",
+                "portproxy",
+                "add",
+                "v4tov4",
+                &la_arg,
+                &lp_arg,
+                &ca_arg,
+                &cp_arg,
+            ]),
+        };
+
+        match final_res {
+            Ok(()) => updated += 1,
+            Err(e) => failed.push(format!("{}:{}: {}", rule.listen_addr, rule.listen_port, e)),
+        }
+    }
+
+    Ok(SyncSummary { updated, failed })
+}
+
+#[tauri::command]
 async fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_str = exe.to_string_lossy().into_owned().replace('\'', "''");
@@ -780,6 +846,7 @@ pub fn run() {
             add_firewall_rule,
             remove_firewall_rule,
             forward_port,
+            sync_rules_wsl_ip,
             restart_as_admin,
         ])
         .run(tauri::generate_context!())
