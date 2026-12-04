@@ -1,6 +1,6 @@
 [package]
 name = "wslforward"
-version = "0.1.0"
+version = "0.1.1"
 description = "WSL2 port forwarding manager"
 authors = ["InsHomePgup"]
 edition = "2021"
