@@ -31,7 +31,7 @@ WSLForward 提供图形界面，让你能够：
 从 [Releases](https://github.com/InsHomePgup/WSLForward/releases) 页面下载最新版本：
 
 - `WSLForward_x.x.x_x64-setup.exe` — 安装版（推荐）
-- `WSLForward_x.x.x_x64.msi` — MSI 安装包
+- `WSLForward_x.x.x_x64-portable.zip` — 绿色便携版（解压即用）
 
 无需额外运行时，WebView2 在 Windows 10/11 上已预装。
 
@@ -67,5 +67,5 @@ pnpm tauri build
 | 前端 | Vue 3 + TypeScript + Vite |
 | 样式 | UnoCSS（兼容 Tailwind） |
 | 后端 | Rust（Tauri v2） |
-| 打包 | Tauri bundler（NSIS / MSI） |
+| 打包 | Tauri bundler（NSIS）+ Portable |
 | CI | GitHub Actions（windows-latest） |

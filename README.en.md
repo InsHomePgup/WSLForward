@@ -31,7 +31,7 @@ WSLForward gives you a GUI to:
 Download the latest release from the [Releases](https://github.com/InsHomePgup/WSLForward/releases) page:
 
 - `WSLForward_x.x.x_x64-setup.exe` — installer (recommended)
-- `WSLForward_x.x.x_x64.msi` — MSI package
+- `WSLForward_x.x.x_x64-portable.zip` — portable version (extract and run)
 
 No additional runtime required — WebView2 is pre-installed on Windows 10/11.
 
@@ -67,5 +67,5 @@ The installer will be output to `src-tauri/target/release/bundle/`.
 | Frontend | Vue 3 + TypeScript + Vite |
 | Styling | UnoCSS (Tailwind-compatible) |
 | Backend | Rust (Tauri v2) |
-| Packaging | Tauri bundler (NSIS / MSI) |
+| Packaging | Tauri bundler (NSIS) + Portable |
 | CI | GitHub Actions (windows-latest) |

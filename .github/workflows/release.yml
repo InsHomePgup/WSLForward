@@ -48,9 +48,22 @@ jobs:
 
             ### 下载
             - `WSLForward_x.x.x_x64-setup.exe` — 安装版（推荐）
-            - `WSLForward_x.x.x_x64.msi` — MSI 安装包
+            - `WSLForward_x.x.x_x64-portable.zip` — 绿色便携版（解压即用）
 
             ### 使用说明
             需要以管理员身份运行以操作 netsh portproxy 规则。
           releaseDraft: false
           prerelease: false
+
+      - name: Package and upload portable build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $stage = "portable-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "src-tauri/target/release/wslforward.exe" "$stage/WSLForward.exe"
+          $zipName = "WSLForward_${version}_x64-portable.zip"
+          Compress-Archive -Path "$stage/WSLForward.exe" -DestinationPath $zipName -Force
+          gh release upload "${{ github.ref_name }}" $zipName --clobber

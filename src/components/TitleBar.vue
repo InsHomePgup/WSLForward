@@ -66,9 +66,7 @@ onUnmounted(() => {
 <template>
   <header class="pl-3.5 pr-0 bg-md-surface-low flex shrink-0 h-10 select-none items-center justify-between">
     <div class="flex gap-2.5 items-center" data-tauri-drag-region>
-      <div class="text-md-on-primary-container rounded-lg bg-md-primary-container flex h-6 w-6 items-center justify-center">
-        <span class="i-material-symbols-swap-horiz-rounded text-base" />
-      </div>
+      <img src="/icon.svg" alt="" class="shrink-0 h-6 w-6 pointer-events-none" draggable="false">
       <span class="text-[13px] text-md-on-surface tracking-tight font-semibold">{{ t.appName }}</span>
     </div>
 

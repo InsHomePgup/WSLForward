@@ -27,13 +27,33 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
+    "publisher": "InsHomePgup",
+    "homepage": "https://github.com/InsHomePgup/WSLForward",
+    "copyright": "Copyright © 2026 InsHomePgup",
+    "category": "DeveloperTool",
+    "shortDescription": "WSL2 port forwarding manager",
+    "longDescription": "A lightweight Windows desktop utility to view, add, delete, and sync WSL2 netsh portproxy rules and Windows Firewall LAN rules.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "nsis/header.bmp",
+        "uninstallerHeaderImage": "nsis/header.bmp",
+        "sidebarImage": "nsis/sidebar.bmp",
+        "installMode": "both",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "installerHooks": "nsis/hooks.nsh"
+      }
+    }
   }
 }
