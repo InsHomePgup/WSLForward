@@ -97,6 +97,19 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
     Ok(())
 }
 
+pub fn sync_tray_visibility(app: &AppHandle, state: &Arc<AppState>, visible: bool) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_visible(visible);
+        if !visible {
+            if let Some(pop) = app.get_webview_window("tray-popover") {
+                let _ = pop.hide();
+            }
+        }
+    } else if visible {
+        let _ = setup_tray(app, state.clone());
+    }
+}
+
 pub fn show_main_window(app: &AppHandle) {
     if let Some(pop) = app.get_webview_window("tray-popover") {
         let _ = pop.hide();
@@ -109,9 +122,29 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 fn toggle_popover(app: &AppHandle, click_pos: PhysicalPosition<f64>, rect: Rect) {
-    let Some(pop) = app.get_webview_window("tray-popover") else {
-        show_main_window(app);
-        return;
+    let pop = if let Some(existing) = app.get_webview_window("tray-popover") {
+        existing
+    } else {
+        match tauri::WebviewWindowBuilder::new(
+            app,
+            "tray-popover",
+            tauri::WebviewUrl::App("/?view=popover".into()),
+        )
+        .title("WSLForward Quick Panel")
+        .inner_size(360.0, 480.0)
+        .resizable(false)
+        .decorations(false)
+        .visible(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .build()
+        {
+            Ok(w) => w,
+            Err(_) => {
+                show_main_window(app);
+                return;
+            }
+        }
     };
 
     if pop.is_visible().unwrap_or(false) {

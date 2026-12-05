@@ -53,6 +53,7 @@ pub struct PortProxyRule {
     pub in_excluded_range: bool,
     pub avoided_from: Option<u16>,
     pub pending_remove_in_secs: Option<u64>,
+    pub pinned: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -134,6 +135,8 @@ pub struct AppState {
     last_policy_fw_sig: Mutex<Option<String>>,
     pub watcher_paused: Arc<AtomicBool>,
     pub quitting: Arc<AtomicBool>,
+    fast_loaded: AtomicBool,
+    slow_refresh_in_flight: AtomicBool,
     reconcile_lock: Mutex<()>,
 }
 
@@ -176,8 +179,124 @@ impl AppState {
             last_policy_fw_sig: Mutex::new(None),
             watcher_paused: Arc::new(AtomicBool::new(paused)),
             quitting: Arc::new(AtomicBool::new(false)),
+            fast_loaded: AtomicBool::new(false),
+            slow_refresh_in_flight: AtomicBool::new(false),
             reconcile_lock: Mutex::new(()),
         }
+    }
+
+    pub async fn refresh_fast_sources(&self) {
+        let start = Instant::now();
+        let netsh_task = tokio::task::spawn_blocking(show_all_rules);
+        let fw_task = tokio::task::spawn_blocking(gather_firewall_rules);
+        let win_task = tokio::task::spawn_blocking(collect_win_net_snapshot);
+
+        let mut errors = Vec::new();
+        let mut debug_log = Vec::new();
+
+        let netsh_rows = match netsh_task.await {
+            Ok((rows, err_opt, log)) => {
+                debug_log.push(log);
+                if let Some(e) = err_opt {
+                    errors.push(e);
+                }
+                rows
+            }
+            Err(e) => {
+                errors.push(format!("netsh task failed: {e}"));
+                Vec::new()
+            }
+        };
+
+        let fw_rules = match fw_task.await {
+            Ok((rules, err_opt, log)) => {
+                if !log.is_empty() {
+                    debug_log.push(log);
+                }
+                if let Some(e) = err_opt {
+                    errors.push(e);
+                }
+                rules
+            }
+            Err(e) => {
+                errors.push(format!("Firewall scan task failed: {e}"));
+                Vec::new()
+            }
+        };
+
+        let win_snap = match win_task.await {
+            Ok(snap) => {
+                debug_log.push(format!(
+                    "[win_net] {} listeners, {} LAN IPs, {} excluded ranges",
+                    snap.listeners.len(),
+                    snap.lan_ips.len(),
+                    snap.excluded_ranges.len()
+                ));
+                snap
+            }
+            Err(e) => {
+                errors.push(format!("Windows network scan failed: {e}"));
+                WinNetSnapshot::default()
+            }
+        };
+
+        debug_log.push(format!("[refresh_fast] {:?}", start.elapsed()));
+
+        *self.cached_netsh.write().await = netsh_rows;
+        *self.cached_fw.write().await = fw_rules;
+        *self.cached_win_net.write().await = win_snap;
+        *self.cached_errors.write().await = errors;
+        *self.cached_debug_log.write().await = debug_log;
+        self.fast_loaded.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn ensure_fast_snapshot_and_kick_slow(self: &Arc<Self>, app: &AppHandle) {
+        if !self.fast_loaded.load(Ordering::SeqCst) {
+            let _lock = self.reconcile_lock.lock().await;
+            if !self.fast_loaded.load(Ordering::SeqCst) {
+                self.refresh_fast_sources().await;
+            }
+        }
+        self.kick_slow_refresh(app);
+    }
+
+    pub fn kick_slow_refresh(self: &Arc<Self>, app: &AppHandle) {
+        if self
+            .slow_refresh_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let st = Arc::clone(self);
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let start = Instant::now();
+            let wsl_task = tokio::task::spawn_blocking(scan_running_distros);
+            let docker_task = tokio::task::spawn_blocking(gather_docker_containers);
+
+            if let Ok(scan) = wsl_task.await {
+                let logs = scan.logs.clone();
+                *st.cached_wsl.write().await = scan;
+                st.cached_debug_log.write().await.extend(logs);
+                st.reconcile(&app_c, false).await;
+            }
+
+            if let Ok((containers, logs)) = docker_task.await {
+                let changed = *st.cached_docker.read().await != containers;
+                *st.cached_docker.write().await = containers;
+                st.cached_debug_log.write().await.extend(logs);
+                st.cached_debug_log
+                    .write()
+                    .await
+                    .push(format!("[refresh_slow] {:?}", start.elapsed()));
+                if changed {
+                    st.reconcile(&app_c, false).await;
+                }
+            }
+
+            st.slow_refresh_in_flight.store(false, Ordering::SeqCst);
+        });
     }
 
     pub async fn refresh_sources(&self) {
@@ -268,6 +387,7 @@ impl AppState {
         *self.cached_win_net.write().await = win_snap;
         *self.cached_errors.write().await = errors;
         *self.cached_debug_log.write().await = debug_log;
+        self.fast_loaded.store(true, Ordering::SeqCst);
     }
 
     pub async fn reconcile(&self, app: &AppHandle, refresh_first: bool) {
@@ -276,15 +396,20 @@ impl AppState {
             self.refresh_sources().await;
         }
 
-        let (policies, pinned, settings, existing_managed) = {
+        let (policies, pinned, pinned_rules, settings, existing_managed) = {
             let guard = self.policy_store.read().await;
             (
                 guard.data.policies.clone(),
                 guard.data.pinned.clone(),
+                guard.data.pinned_rules.clone(),
                 guard.data.settings.clone(),
                 guard.managed.rules.clone(),
             )
         };
+        let pinned_rule_keys: HashSet<(String, u16)> = pinned_rules
+            .iter()
+            .map(|r| (r.listen_addr.clone(), r.listen_port))
+            .collect();
 
         self.watcher_paused.store(
             settings.auto_forward_paused || settings.emergency_stop,
@@ -458,6 +583,12 @@ impl AppState {
             if live_keys.contains(&key) {
                 continue;
             }
+            if pinned_rule_keys.contains(&(old.listen_addr.clone(), old.listen_port)) {
+                pending.remove(&key);
+                reserved_listen_ports.insert(old.listen_port);
+                active_managed.push(old.clone());
+                continue;
+            }
             let grace_secs = if old.policy_id.starts_with("pin:") {
                 15
             } else {
@@ -499,7 +630,9 @@ impl AppState {
                     continue;
                 }
                 let ik = idle_key(la, lp_u16);
-                if live_wsl_ports_all.contains(&cp_u16) {
+                if pinned_rule_keys.contains(&(la.clone(), lp_u16))
+                    || live_wsl_ports_all.contains(&cp_u16)
+                {
                     pending.remove(&ik);
                     continue;
                 }
@@ -694,6 +827,34 @@ impl AppState {
             });
         }
 
+        let default_wsl_ip = wsl_scan
+            .distros
+            .iter()
+            .find(|d| d.running && d.ip.is_some())
+            .and_then(|d| d.ip.clone());
+        let mut pinned_rule_lan_ports: Vec<u16> = Vec::new();
+        for pr in &pinned_rules {
+            if pr.allow_lan {
+                pinned_rule_lan_ports.push(pr.listen_port);
+            }
+            let exists_in_netsh = netsh_rows.iter().any(|(la, lp, _, _)| {
+                la == &pr.listen_addr && lp.parse::<u16>().ok() == Some(pr.listen_port)
+            });
+            let queued = to_add_netsh
+                .iter()
+                .any(|(la, lp, _, _)| la == &pr.listen_addr && *lp == pr.listen_port);
+            if !exists_in_netsh && !queued {
+                if let Some(ip) = &default_wsl_ip {
+                    to_add_netsh.push((
+                        pr.listen_addr.clone(),
+                        pr.listen_port,
+                        ip.clone(),
+                        pr.connect_port,
+                    ));
+                }
+            }
+        }
+
         // Clean up bridges no longer in active_managed
         let active_bridge_ports: HashSet<u16> = active_managed
             .iter()
@@ -772,6 +933,7 @@ impl AppState {
             }
         }
         let mut pinned_lan_ports: Vec<u16> = Vec::new();
+        pinned_lan_ports.extend(pinned_rule_lan_ports);
         for pin in &pinned {
             if pin.visibility == ServiceVisibility::Lan {
                 let pid = pin_policy_id(&pin.id);
@@ -1094,8 +1256,18 @@ impl AppState {
         let _lock = self.reconcile_lock.lock().await;
         self.refresh_sources().await;
 
-        let wsl_scan = self.cached_wsl.read().await.clone();
-        let netsh_rows = self.cached_netsh.read().await.clone();
+        let (wsl_scan, netsh_rows, pinned_rule_keys) = {
+            let wsl = self.cached_wsl.read().await.clone();
+            let rows = self.cached_netsh.read().await.clone();
+            let guard = self.policy_store.read().await;
+            let prk: HashSet<(String, u16)> = guard
+                .data
+                .pinned_rules
+                .iter()
+                .map(|r| (r.listen_addr.clone(), r.listen_port))
+                .collect();
+            (wsl, rows, prk)
+        };
         let live_ports: HashSet<u16> = wsl_scan.sockets.iter().map(|s| s.port).collect();
 
         let mut targets: Vec<(String, u16)> = Vec::new();
@@ -1103,6 +1275,9 @@ impl AppState {
         for (la, lp, _, cp) in &netsh_rows {
             let Ok(lp_u16) = lp.parse::<u16>() else { continue };
             let Ok(cp_u16) = cp.parse::<u16>() else { continue };
+            if pinned_rule_keys.contains(&(la.clone(), lp_u16)) {
+                continue;
+            }
             if !live_ports.contains(&cp_u16) {
                 targets.push((la.clone(), lp_u16));
                 fw_ports.push(lp_u16);
@@ -1146,22 +1321,33 @@ impl AppState {
             guard.data.settings.cleanup_auto_on_exit
         };
         if cleanup {
-            let targets: Vec<(String, u16)> = {
+            let (targets, keep_pinned): (Vec<(String, u16)>, HashSet<(String, u16)>) = {
                 let guard = self.policy_store.read().await;
-                guard
+                let prk: HashSet<(String, u16)> = guard
+                    .data
+                    .pinned_rules
+                    .iter()
+                    .map(|r| (r.listen_addr.clone(), r.listen_port))
+                    .collect();
+                let list = guard
                     .managed
                     .rules
                     .iter()
                     .filter(|m| m.transport == RuleTransport::Netsh)
+                    .filter(|m| !prk.contains(&(m.listen_addr.clone(), m.listen_port)))
                     .map(|m| (m.listen_addr.clone(), m.listen_port))
-                    .collect()
+                    .collect();
+                (list, prk)
             };
             if !targets.is_empty() {
                 let _ = netsh::delete_rules_batch(&targets).await;
             }
             let _ = tokio::task::spawn_blocking(|| sync_policy_firewall_rules(&[])).await;
             let mut guard = self.policy_store.write().await;
-            guard.managed.rules.clear();
+            guard
+                .managed
+                .rules
+                .retain(|m| keep_pinned.contains(&(m.listen_addr.clone(), m.listen_port)));
             let _ = guard.save_managed();
         }
     }
@@ -1178,15 +1364,20 @@ impl AppState {
         let pending = self.pending_removals.lock().await.clone();
         let conflicts = self.conflicts.lock().await.clone();
 
-        let (policies, pinned, settings, managed_rules) = {
+        let (policies, pinned, pinned_rules, settings, managed_rules) = {
             let guard = self.policy_store.read().await;
             (
                 guard.data.policies.clone(),
                 guard.data.pinned.clone(),
+                guard.data.pinned_rules.clone(),
                 guard.data.settings.clone(),
                 guard.managed.rules.clone(),
             )
         };
+        let pinned_rule_keys: HashSet<(String, u16)> = pinned_rules
+            .iter()
+            .map(|r| (r.listen_addr.clone(), r.listen_port))
+            .collect();
 
         let fw_bitmap = FirewallBitmap::from_rules(&fw_rules);
 
@@ -1202,11 +1393,19 @@ impl AppState {
             .collect();
 
         let live_wsl_ports_set: HashSet<u16> = wsl_scan.sockets.iter().map(|s| s.port).collect();
-        let mut rules: Vec<PortProxyRule> = Vec::with_capacity(netsh_rows.len() + bridges.len());
+        let default_wsl_ip = wsl_scan
+            .distros
+            .iter()
+            .find(|d| d.running && d.ip.is_some())
+            .and_then(|d| d.ip.clone())
+            .unwrap_or_default();
+        let mut seen_netsh_keys: HashSet<(String, u16)> = HashSet::with_capacity(netsh_rows.len());
+        let mut rules: Vec<PortProxyRule> = Vec::with_capacity(netsh_rows.len() + bridges.len() + pinned_rules.len());
 
         for (la, lp, ca, cp) in &netsh_rows {
             let lp_u16 = lp.parse::<u16>().unwrap_or(0);
             let cp_u16 = cp.parse::<u16>().unwrap_or(0);
+            seen_netsh_keys.insert((la.clone(), lp_u16));
             let win_state_enum = win_snap.classify_port(la, lp_u16);
             let (win_state, conflict_pid) = format_win_state(&win_state_enum);
             let win_open = win_state_enum == WinPortState::Listening;
@@ -1262,6 +1461,40 @@ impl AppState {
                 in_excluded_range,
                 avoided_from,
                 pending_remove_in_secs,
+                pinned: pinned_rule_keys.contains(&(la.clone(), lp_u16)),
+            });
+        }
+
+        for pr in &pinned_rules {
+            if seen_netsh_keys.contains(&(pr.listen_addr.clone(), pr.listen_port)) {
+                continue;
+            }
+            let firewall_open = pr.allow_lan || fw_bitmap.is_open(pr.listen_port);
+            let wsl_running = live_wsl_ports_set.contains(&pr.connect_port);
+            let conflict_pid = win_snap.is_port_occupied_by_other(pr.listen_port);
+            rules.push(PortProxyRule {
+                listen_addr: pr.listen_addr.clone(),
+                listen_port: pr.listen_port.to_string(),
+                connect_addr: default_wsl_ip.clone(),
+                connect_port: pr.connect_port.to_string(),
+                win_open: false,
+                firewall_open,
+                wsl_running,
+                docker_matches: find_docker_matches(&containers, pr.connect_port),
+                source: RuleSource::Manual,
+                policy_id: None,
+                transport: RuleTransport::Netsh,
+                wsl_bind: "any".to_string(),
+                win_state: if conflict_pid.is_some() {
+                    "port_conflict".to_string()
+                } else {
+                    "closed".to_string()
+                },
+                conflict_pid,
+                in_excluded_range: win_snap.is_in_excluded_range(pr.listen_port),
+                avoided_from: None,
+                pending_remove_in_secs: None,
+                pinned: true,
             });
         }
 
@@ -1297,6 +1530,7 @@ impl AppState {
                 in_excluded_range: win_snap.is_in_excluded_range(b.listen_port),
                 avoided_from,
                 pending_remove_in_secs,
+                pinned: false,
             });
         }
 

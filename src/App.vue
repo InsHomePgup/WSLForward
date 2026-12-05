@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AutoForwardPolicy } from './types'
+import type { AutoForwardPolicy, CustomPanelId, ServiceCategory } from './types'
 import { useEventListener } from '@vueuse/core'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import AddRuleDialog from './components/AddRuleDialog.vue'
@@ -9,16 +9,43 @@ import ConsoleView from './components/ConsoleView.vue'
 import DockerView from './components/DockerView.vue'
 import RulesView from './components/RulesView.vue'
 import ServicesView from './components/ServicesView.vue'
+import SettingsView from './components/SettingsView.vue'
 import TitleBar from './components/TitleBar.vue'
 import ToastContainer from './components/ToastContainer.vue'
 import TrayPopoverView from './components/TrayPopoverView.vue'
+import UpdateDialog from './components/UpdateDialog.vue'
+import { useFont } from './composables/useFont'
 import { useForwardStore } from './composables/useForwardStore'
 import { useTheme } from './composables/useTheme'
 import { useUpdater } from './composables/useUpdater'
+import { useI18n } from './i18n'
 
 useTheme()
+useFont()
+const { t } = useI18n()
 const store = useForwardStore()
 const updater = useUpdater()
+
+const activeCustomPanel = computed<CustomPanelId | null>(() => {
+  const nav = store.activeNav.value
+  return nav.startsWith('panel:')
+    ? nav.slice(6) as CustomPanelId
+    : null
+})
+
+const customPanelMeta = computed<{ category: 'vite' | ServiceCategory, title: string } | null>(() => {
+  const id = activeCustomPanel.value
+  if (!id || id === 'docker')
+    return null
+  const labels: Record<Exclude<CustomPanelId, 'docker'>, string> = {
+    vite: t.value.catVite,
+    frontend: t.value.catFrontend,
+    backend: t.value.catBackend,
+    database: t.value.catDatabase,
+    ai_tools: t.value.catAiTools,
+  }
+  return { category: id, title: labels[id] }
+})
 
 const isPopover = computed(() =>
   typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('view') === 'popover',
@@ -90,8 +117,20 @@ onUnmounted(() => {
 
       <main class="pb-3 pr-3 flex-1 min-h-0 min-w-0">
         <div class="border border-md-outline-variant/50 rounded-[24px] bg-md-surface h-full w-full shadow-xs overflow-hidden">
+          <RulesView
+            v-if="store.activeNav.value === 'rules'"
+            @open-add-rule="openAddRule"
+          />
           <ServicesView
-            v-if="store.activeNav.value === 'services'"
+            v-else-if="store.activeNav.value === 'services'"
+            @open-add-rule="openAddRule"
+            @open-add-policy="openAddPolicy"
+          />
+          <DockerView v-else-if="activeCustomPanel === 'docker'" />
+          <ServicesView
+            v-else-if="customPanelMeta"
+            :locked-category="customPanelMeta.category"
+            :panel-title="customPanelMeta.title"
             @open-add-rule="openAddRule"
             @open-add-policy="openAddPolicy"
           />
@@ -100,11 +139,7 @@ onUnmounted(() => {
             @open-create-policy="openAddPolicy"
             @open-edit-policy="openEditPolicy"
           />
-          <RulesView
-            v-else-if="store.activeNav.value === 'rules'"
-            @open-add-rule="openAddRule"
-          />
-          <DockerView v-else-if="store.activeNav.value === 'docker'" />
+          <SettingsView v-else-if="store.activeNav.value === 'settings'" />
           <ConsoleView v-else />
         </div>
       </main>
@@ -116,6 +151,7 @@ onUnmounted(() => {
       :editing-policy="editingPolicy"
       @close="showAddDialog = false"
     />
+    <UpdateDialog />
     <ToastContainer />
   </div>
 </template>

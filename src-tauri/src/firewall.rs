@@ -85,7 +85,134 @@ pub fn parse_firewall_rules(raw: &str) -> Vec<FirewallRuleEntry> {
         .collect()
 }
 
+#[cfg(target_os = "windows")]
+fn gather_firewall_rules_com() -> Result<Vec<FirewallRuleEntry>, String> {
+    use windows::core::{Interface, VARIANT};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_TRUE};
+    use windows::Win32::NetworkManagement::WindowsFirewall::{
+        INetFwPolicy2, INetFwRule, NetFwPolicy2, NET_FW_ACTION_ALLOW, NET_FW_RULE_DIR_IN,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Ole::IEnumVARIANT;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let need_uninit = if hr.is_ok() {
+            true
+        } else if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return Err(format!("CoInitializeEx failed: {:?}", hr));
+        };
+        let _guard = ComGuard(need_uninit);
+
+        let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("CoCreateInstance INetFwPolicy2 failed: {e}"))?;
+        let rules = policy
+            .Rules()
+            .map_err(|e| format!("INetFwPolicy2::Rules failed: {e}"))?;
+        let enum_unk = rules
+            ._NewEnum()
+            .map_err(|e| format!("INetFwRules::_NewEnum failed: {e}"))?;
+        let enum_var: IEnumVARIANT = enum_unk
+            .cast()
+            .map_err(|e| format!("Cast to IEnumVARIANT failed: {e}"))?;
+
+        let mut out = Vec::new();
+        loop {
+            let mut batch: [VARIANT; 32] = std::array::from_fn(|_| VARIANT::new());
+            let mut fetched: u32 = 0;
+            let hr_next = enum_var.Next(&mut batch, &mut fetched);
+            if hr_next.is_err() || fetched == 0 {
+                break;
+            }
+            for item in &batch[..fetched as usize] {
+                let raw = item.as_raw();
+                let vt = raw.Anonymous.Anonymous.vt;
+                if vt != 9 && vt != 13 {
+                    continue;
+                }
+                let ptr = raw.Anonymous.Anonymous.Anonymous.pdispVal;
+                if ptr.is_null() {
+                    continue;
+                }
+                let unk: &windows::core::IUnknown =
+                    std::mem::transmute(&raw.Anonymous.Anonymous.Anonymous.punkVal);
+                let Ok(rule) = unk.cast::<INetFwRule>() else {
+                    continue;
+                };
+                let Ok(enabled) = rule.Enabled() else {
+                    continue;
+                };
+                if enabled != VARIANT_TRUE {
+                    continue;
+                }
+                let Ok(dir) = rule.Direction() else {
+                    continue;
+                };
+                if dir != NET_FW_RULE_DIR_IN {
+                    continue;
+                }
+                let Ok(action) = rule.Action() else {
+                    continue;
+                };
+                if action != NET_FW_ACTION_ALLOW {
+                    continue;
+                }
+                let Ok(proto_num) = rule.Protocol() else {
+                    continue;
+                };
+                let protocol = match proto_num {
+                    6 => "TCP",
+                    256 => "Any",
+                    17 => "UDP",
+                    _ => continue,
+                };
+                let name = rule.Name().map(|b| b.to_string()).unwrap_or_default();
+                let local_port = rule
+                    .LocalPorts()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let normalized_port = if local_port.trim().is_empty() {
+                    "Any".to_string()
+                } else {
+                    local_port
+                };
+                out.push(FirewallRuleEntry {
+                    name,
+                    protocol: protocol.to_string(),
+                    local_port: normalized_port,
+                });
+            }
+            if fetched < 32 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
 pub fn gather_firewall_rules() -> (Vec<FirewallRuleEntry>, Option<String>, String) {
+    #[cfg(target_os = "windows")]
+    {
+        let start = std::time::Instant::now();
+        if let Ok(rules) = gather_firewall_rules_com() {
+            let log = format!("[firewall-com] {:?} -> {} rules", start.elapsed(), rules.len());
+            return (rules, None, log);
+        }
+    }
+
     let (out, detail) = exec_debug(&[
         "powershell",
         "-NoProfile",

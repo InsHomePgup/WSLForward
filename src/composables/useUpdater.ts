@@ -14,6 +14,8 @@ const downloading = ref(false)
 const progressPercent = ref(0)
 const availableUpdate = shallowRef<Update | null>(null)
 const lastError = ref('')
+const dialogOpen = ref(false)
+const checkedOnce = ref(false)
 
 export function useUpdater() {
   const { t } = useI18n()
@@ -39,6 +41,7 @@ export function useUpdater() {
     try {
       const update = await check()
       availableUpdate.value = update
+      checkedOnce.value = true
       if (update) {
         store.clog(`Update available: v${update.version}`)
         if (!silent)
@@ -51,6 +54,7 @@ export function useUpdater() {
     catch (e) {
       const msg = String(e)
       lastError.value = msg
+      checkedOnce.value = true
       store.clog(`Update check failed: ${msg}`, silent ? 'warn' : 'error')
       if (!silent)
         showToast(`${t.value.updateFailed}: ${msg}`, 'error')
@@ -97,6 +101,16 @@ export function useUpdater() {
     }
   }
 
+  function openUpdateDialog(autoCheck = true) {
+    dialogOpen.value = true
+    if (autoCheck && !availableUpdate.value && !checking.value && !downloading.value)
+      checkForUpdate(true)
+  }
+
+  function closeUpdateDialog() {
+    dialogOpen.value = false
+  }
+
   return {
     currentVersion,
     checking,
@@ -104,8 +118,12 @@ export function useUpdater() {
     progressPercent,
     availableUpdate,
     lastError,
+    dialogOpen,
+    checkedOnce,
     loadVersion,
     checkForUpdate,
     installUpdate,
+    openUpdateDialog,
+    closeUpdateDialog,
   }
 }

@@ -10,9 +10,10 @@ const emit = defineEmits<{
   (e: 'openAddRule'): void
 }>()
 
-type FilterMode = 'all' | 'active' | 'lan' | 'outdated' | 'auto' | 'manual' | 'conflict'
+type FilterMode = 'all' | 'pinned' | 'active' | 'lan' | 'outdated' | 'auto' | 'manual' | 'conflict'
 type RuleSortBy = 'listen_port' | 'status'
 type SortDir = 'asc' | 'desc'
+type ViewMode = 'card' | 'list'
 
 interface RuleGroupRow {
   kind: 'group'
@@ -46,6 +47,15 @@ const foldConsecutive = ref(true)
 const expandedGroups = ref<Set<string>>(new Set())
 const selectedKeys = ref<Set<string>>(new Set())
 const copiedRuleKey = ref('')
+const storedRulesView = localStorage.getItem('wslforward-rules-view')
+const viewMode = ref<ViewMode>(storedRulesView === 'card'
+  ? 'card'
+  : 'list')
+
+function setViewMode(mode: ViewMode) {
+  viewMode.value = mode
+  localStorage.setItem('wslforward-rules-view', mode)
+}
 
 function toggleSort(column: RuleSortBy) {
   if (sortBy.value === column) {
@@ -114,10 +124,13 @@ function isConflict(rule: PortProxyRule): boolean {
 
 const activeCount = computed(() => store.rules.value.filter(r => r.win_open && r.wsl_running).length)
 const lanCount = computed(() => store.rules.value.filter(r => r.firewall_open).length)
+const pinnedCount = computed(() => store.rules.value.filter(r => r.pinned).length)
 
 const filteredRules = computed(() => {
   const q = store.rulesSearchQuery.value.trim().toLowerCase()
   const filtered = store.rules.value.filter((r) => {
+    if (filterMode.value === 'pinned' && !r.pinned)
+      return false
     if (filterMode.value === 'active' && !(r.win_open && r.wsl_running))
       return false
     if (filterMode.value === 'lan' && !r.firewall_open)
@@ -143,6 +156,11 @@ const filteredRules = computed(() => {
   })
 
   return [...filtered].sort((a, b) => {
+    if (a.pinned !== b.pinned) {
+      return a.pinned
+        ? -1
+        : 1
+    }
     const dir = sortDir.value === 'asc'
       ? 1
       : -1
@@ -181,7 +199,7 @@ const displayRows = computed<DisplayRow[]>(() => {
   let i = 0
   while (i < list.length) {
     const first = list[i]
-    if (first.transport !== 'netsh') {
+    if (first.transport !== 'netsh' || first.pinned) {
       rows.push({
         kind: 'single',
         id: ruleKey(first),
@@ -197,6 +215,7 @@ const displayRows = computed<DisplayRow[]>(() => {
       const cur = list[j]
       if (
         cur.transport === 'netsh'
+        && !cur.pinned
         && cur.listen_addr === prev.listen_addr
         && cur.connect_addr === prev.connect_addr
         && cur.source === prev.source
@@ -429,6 +448,17 @@ function resetFilters() {
             {{ tab[1] }}
           </button>
           <button
+            v-if="pinnedCount > 0 || filterMode === 'pinned'"
+            type="button"
+            class="text-[12px] font-medium px-3 rounded-full h-8 cursor-pointer transition-colors"
+            :class="filterMode === 'pinned'
+              ? 'bg-md-primary text-md-on-primary'
+              : 'border border-md-outline-variant text-md-on-surface-variant hover:bg-md-on-surface/5'"
+            @click="filterMode = 'pinned'"
+          >
+            {{ t.filterPinnedRules }} ({{ pinnedCount }})
+          </button>
+          <button
             v-if="store.outdatedRules.value.length > 0"
             type="button"
             class="text-[12px] font-medium px-3 rounded-full h-8 cursor-pointer transition-colors"
@@ -443,6 +473,42 @@ function resetFilters() {
       </div>
 
       <div class="flex flex-wrap gap-2 items-center">
+        <button
+          v-if="viewMode === 'card' && filteredRules.length > 0"
+          type="button"
+          class="text-[11px] font-medium px-2.5 border border-md-outline-variant/70 rounded-full inline-flex gap-1.5 h-8 cursor-pointer transition-colors items-center hover:bg-md-on-surface/5"
+          @click="toggleSelectAll"
+        >
+          <input
+            type="checkbox"
+            :checked="allFilteredSelected"
+            class="accent-md-primary rounded h-3.5 w-3.5 pointer-events-none"
+            tabindex="-1"
+          >
+          <span>{{ t.selectAll }}</span>
+        </button>
+
+        <div class="p-0.5 border border-md-outline-variant/50 rounded-full bg-md-surface-low inline-flex">
+          <button
+            type="button"
+            class="text-[11px] font-medium px-2.5 rounded-full inline-flex gap-1 h-7 cursor-pointer transition-all items-center"
+            :class="viewMode === 'card' ? 'bg-md-surface-lowest text-md-on-surface shadow-xs' : 'text-md-on-surface-variant hover:text-md-on-surface'"
+            @click="setViewMode('card')"
+          >
+            <span class="i-material-symbols-grid-view-rounded text-[15px]" />
+            <span>{{ t.viewCard }}</span>
+          </button>
+          <button
+            type="button"
+            class="text-[11px] font-medium px-2.5 rounded-full inline-flex gap-1 h-7 cursor-pointer transition-all items-center"
+            :class="viewMode === 'list' ? 'bg-md-surface-lowest text-md-on-surface shadow-xs' : 'text-md-on-surface-variant hover:text-md-on-surface'"
+            @click="setViewMode('list')"
+          >
+            <span class="i-material-symbols-view-list-rounded text-[15px]" />
+            <span>{{ t.viewList }}</span>
+          </button>
+        </div>
+
         <button
           type="button"
           class="text-[12px] font-medium px-3 rounded-full inline-flex gap-1.5 h-8 cursor-pointer transition-colors items-center"
@@ -516,53 +582,53 @@ function resetFilters() {
       </div>
     </div>
 
-    <div class="m3-card flex flex-1 flex-col min-h-0 overflow-hidden">
-      <div v-if="store.rules.value.length === 0" class="p-8 text-center flex flex-1 flex-col items-center justify-center">
-        <div class="text-md-primary mb-3 rounded-2xl bg-md-primary-container/60 flex h-14 w-14 items-center justify-center">
-          <span class="i-material-symbols-swap-horiz-rounded text-3xl" />
-        </div>
-        <h2 class="text-[15px] text-md-on-surface font-semibold m-0">
-          {{ t.emptyRulesTitle }}
-        </h2>
-        <p class="text-[12px] text-md-on-surface-variant leading-relaxed m-0 mt-1 max-w-sm">
-          {{ t.emptyRulesDesc }}
-        </p>
-        <div class="mt-4 flex gap-2 items-center">
-          <button
-            type="button"
-            class="m3-btn-filled"
-            :disabled="!store.adminStatus.value"
-            @click="emit('openAddRule')"
-          >
-            <span class="i-material-symbols-add-rounded text-[16px]" />
-            <span>{{ t.newRule }}</span>
-          </button>
-          <button
-            type="button"
-            class="m3-btn-outlined"
-            @click="store.activeNav.value = 'services'"
-          >
-            <span class="i-material-symbols-hub-rounded text-[16px]" />
-            <span>{{ t.viewServices }}</span>
-          </button>
-        </div>
+    <div v-if="store.rules.value.length === 0" class="p-8 text-center m3-card flex flex-1 flex-col items-center justify-center">
+      <div class="text-md-primary mb-3 rounded-2xl bg-md-primary-container/60 flex h-14 w-14 items-center justify-center">
+        <span class="i-material-symbols-swap-horiz-rounded text-3xl" />
       </div>
-
-      <div v-else-if="filteredRules.length === 0" class="p-8 text-center flex flex-1 flex-col items-center justify-center">
-        <span class="i-material-symbols-filter-list-off-rounded text-3xl text-md-on-surface-variant/60 mb-2" />
-        <p class="text-[13px] text-md-on-surface-variant m-0">
-          {{ t.noMatchingRules }}
-        </p>
+      <h2 class="text-[15px] text-md-on-surface font-semibold m-0">
+        {{ t.emptyRulesTitle }}
+      </h2>
+      <p class="text-[12px] text-md-on-surface-variant leading-relaxed m-0 mt-1 max-w-sm">
+        {{ t.emptyRulesDesc }}
+      </p>
+      <div class="mt-4 flex gap-2 items-center">
         <button
           type="button"
-          class="m3-btn-text text-md-primary mt-2"
-          @click="resetFilters"
+          class="m3-btn-filled"
+          :disabled="!store.adminStatus.value"
+          @click="emit('openAddRule')"
         >
-          {{ t.clearFilters }}
+          <span class="i-material-symbols-add-rounded text-[16px]" />
+          <span>{{ t.newRule }}</span>
+        </button>
+        <button
+          type="button"
+          class="m3-btn-outlined"
+          @click="store.activeNav.value = 'services'"
+        >
+          <span class="i-material-symbols-hub-rounded text-[16px]" />
+          <span>{{ t.viewServices }}</span>
         </button>
       </div>
+    </div>
 
-      <div v-else class="flex-1 overflow-y-auto">
+    <div v-else-if="filteredRules.length === 0" class="p-8 text-center m3-card flex flex-1 flex-col items-center justify-center">
+      <span class="i-material-symbols-filter-list-off-rounded text-3xl text-md-on-surface-variant/60 mb-2" />
+      <p class="text-[13px] text-md-on-surface-variant m-0">
+        {{ t.noMatchingRules }}
+      </p>
+      <button
+        type="button"
+        class="m3-btn-text text-md-primary mt-2"
+        @click="resetFilters"
+      >
+        {{ t.clearFilters }}
+      </button>
+    </div>
+
+    <div v-else-if="viewMode === 'list'" class="m3-card flex flex-1 flex-col min-h-0 overflow-hidden">
+      <div class="flex-1 overflow-y-auto">
         <table class="text-[12px] text-left w-full border-collapse">
           <thead class="bg-md-surface-low/95 top-0 sticky z-10 backdrop-blur-sm">
             <tr class="text-[11px] text-md-on-surface-variant tracking-wide font-semibold border-b border-md-outline-variant/60 uppercase">
@@ -594,13 +660,13 @@ function resetFilters() {
                   <span :class="sortIconFor('status')" class="text-[14px]" />
                 </button>
               </th>
-              <th class="px-3 py-2.5">
+              <th class="px-3 py-2.5 whitespace-nowrap">
                 {{ t.colLan }}
               </th>
-              <th class="px-3 py-2.5">
+              <th class="px-3 py-2.5 whitespace-nowrap">
                 {{ t.colDocker }}
               </th>
-              <th class="px-4 py-2.5 text-right w-32">
+              <th class="px-4 py-2.5 text-right w-32 whitespace-nowrap">
                 {{ t.colActions }}
               </th>
             </tr>
@@ -895,6 +961,13 @@ function resetFilters() {
                 <td class="px-3 py-3">
                   <div class="flex flex-wrap gap-1 items-center">
                     <span
+                      v-if="row.rule.pinned"
+                      class="text-[10px] text-md-on-primary-container font-semibold px-2 py-0.5 rounded-full bg-md-primary-container inline-flex gap-1 items-center"
+                    >
+                      <span class="i-material-symbols-keep-rounded text-[11px]" />
+                      {{ t.pinnedBadge }}
+                    </span>
+                    <span
                       v-if="row.rule.source === 'auto'"
                       class="text-[10px] text-md-on-secondary-container font-semibold px-2 py-0.5 rounded-full bg-md-secondary-container"
                     >
@@ -931,6 +1004,21 @@ function resetFilters() {
 
                 <td class="px-4 py-3 text-right" @click.stop>
                   <div class="inline-flex gap-1 items-center justify-end">
+                    <button
+                      v-if="row.rule.transport === 'netsh'"
+                      type="button"
+                      class="m3-icon-btn h-7 w-7"
+                      :class="row.rule.pinned ? 'text-md-primary bg-md-primary-container/60' : ''"
+                      :title="row.rule.pinned ? t.unpinRule : t.pinRule"
+                      :disabled="store.isBusy(`pin-rule:${row.rule.listen_addr}:${row.rule.listen_port}`)"
+                      @click="store.togglePinRule(row.rule)"
+                    >
+                      <span
+                        class="text-[15px]"
+                        :class="row.rule.pinned ? 'i-material-symbols-keep-rounded' : 'i-material-symbols-keep-outline-rounded'"
+                      />
+                    </button>
+
                     <button
                       v-if="row.rule.source === 'auto' && row.rule.transport === 'netsh'"
                       type="button"
@@ -977,6 +1065,352 @@ function resetFilters() {
           </tbody>
         </table>
       </div>
+    </div>
+
+    <div v-else class="pr-1 flex-1 gap-3 grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] content-start overflow-y-auto">
+      <template v-for="row in displayRows" :key="row.id">
+        <div
+          v-if="row.kind === 'group'"
+          class="p-4 m3-card flex flex-col gap-3 cursor-pointer transition-colors justify-between"
+          :class="isGroupSelected(row) ? 'border-md-primary bg-md-primary-container/15' : 'hover:border-md-primary/40'"
+          @click="toggleGroupSelection(row)"
+        >
+          <div class="flex flex-col gap-2.5">
+            <div class="flex gap-2 items-center justify-between">
+              <div class="text-[12px] font-mono flex flex-wrap gap-1.5 min-w-0 items-center">
+                <input
+                  type="checkbox"
+                  :checked="isGroupSelected(row)"
+                  class="accent-md-primary rounded shrink-0 h-4 w-4 cursor-pointer"
+                  @click.stop
+                  @change="toggleGroupSelection(row)"
+                >
+                <span class="text-md-on-surface-variant">{{ row.listen_addr }}</span>
+                <span class="text-md-on-primary-container font-semibold px-2 py-0.5 rounded-md bg-md-primary-container">
+                  :{{ row.start_listen_port }}-{{ row.end_listen_port }}
+                </span>
+                <span class="i-material-symbols-arrow-right-alt-rounded text-[15px] text-md-on-surface-variant/70" />
+                <span class="text-md-on-surface-variant">{{ row.connect_addr }}</span>
+                <span class="text-md-on-surface font-semibold px-2 py-0.5 rounded-md bg-md-surface-container">
+                  :{{ row.start_connect_port }}-{{ row.end_connect_port }}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                class="m3-icon-btn shrink-0 h-7 w-7"
+                @click.stop="toggleGroupExpand(row.id)"
+              >
+                <span
+                  class="text-[17px]"
+                  :class="expandedGroups.has(row.id) ? 'i-material-symbols-expand-less-rounded' : 'i-material-symbols-expand-more-rounded'"
+                />
+              </button>
+            </div>
+
+            <div class="flex flex-wrap gap-1.5 items-center">
+              <span class="text-[10px] text-md-on-secondary-container font-semibold px-2 py-0.5 rounded-full bg-md-secondary-container">
+                {{ formatMsg(t.portsBadge, { n: row.items.length }) }}
+              </span>
+              <span class="text-[10px] text-md-on-success-container font-semibold px-2 py-0.5 rounded-full bg-md-success-container">
+                {{ t.statusWin }} {{ row.items.filter(r => r.win_open).length }}/{{ row.items.length }}
+              </span>
+              <span class="text-[10px] text-md-on-surface-variant font-semibold px-2 py-0.5 rounded-full bg-md-surface-container">
+                {{ t.statusWsl }} {{ row.items.filter(r => r.wsl_running).length }}/{{ row.items.length }}
+              </span>
+              <span class="text-[10px] text-md-on-surface-variant font-medium px-2 py-0.5 rounded-full bg-md-surface-low">
+                {{ row.source === 'auto' ? 'Auto' : 'Manual' }}
+              </span>
+            </div>
+
+            <div
+              v-if="expandedGroups.has(row.id)"
+              class="pt-2 border-t border-md-outline-variant/40 flex flex-col gap-1.5 max-h-40 overflow-y-auto"
+              @click.stop
+            >
+              <div
+                v-for="rule in row.items"
+                :key="ruleKey(rule)"
+                class="text-[11px] font-mono px-2 py-1 rounded-lg bg-md-surface-low flex gap-2 items-center justify-between"
+              >
+                <div class="flex gap-1.5 items-center">
+                  <span>:{{ rule.listen_port }} → :{{ rule.connect_port }}</span>
+                  <span
+                    class="text-[10px] font-sans px-1.5 py-0.2 rounded-full"
+                    :class="rule.wsl_running ? 'bg-md-success-container text-md-on-success-container' : 'bg-md-surface-container text-md-on-surface-variant'"
+                  >
+                    {{ rule.wsl_running ? t.statusRunning : t.statusNot }}
+                  </span>
+                </div>
+                <div class="flex gap-1 items-center">
+                  <M3Switch
+                    :model-value="rule.firewall_open"
+                    :disabled="!store.adminStatus.value"
+                    :loading="store.isBusy(`firewall:${rule.listen_port}`)"
+                    :aria-label="rule.firewall_open ? t.blockLan : t.allowLan"
+                    @toggle="store.toggleFirewall(rule)"
+                  />
+                  <button
+                    type="button"
+                    class="m3-icon-btn h-6 w-6 hover:text-md-on-error-container hover:bg-md-error-container"
+                    :title="t.deleteRule"
+                    :disabled="!store.adminStatus.value || store.isBusy(`delete:${ruleKey(rule)}`)"
+                    @click="store.deleteRule(rule)"
+                  >
+                    <span class="i-material-symbols-delete-outline-rounded text-[14px]" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pt-2.5 border-t border-md-outline-variant/40 flex gap-2 items-center justify-between" @click.stop>
+            <div class="flex gap-2 items-center">
+              <M3Switch
+                :model-value="groupAllLanOpen(row)"
+                :disabled="!store.adminStatus.value"
+                :loading="store.isBusy(`fw-grp:${row.id}`)"
+                :aria-label="t.allowLan"
+                @toggle="toggleGroupFirewall(row)"
+              />
+              <span class="text-[11px] text-md-on-surface-variant font-medium">
+                {{ t.colLan }} {{ row.items.filter(r => r.firewall_open).length }}/{{ row.items.length }}
+              </span>
+            </div>
+
+            <div class="flex gap-1 items-center">
+              <button
+                v-if="groupHasOutdated(row)"
+                type="button"
+                class="text-[11px] text-md-on-warning-container font-semibold px-2.5 rounded-full bg-md-warning-container inline-flex gap-1 h-7 cursor-pointer items-center disabled:opacity-40"
+                :disabled="!store.adminStatus.value"
+                @click="store.syncRulesToWslIp(row.items)"
+              >
+                <span class="i-material-symbols-sync-rounded text-[13px]" />
+                <span>{{ t.syncRule }}</span>
+              </button>
+              <button
+                type="button"
+                class="m3-icon-btn h-7 w-7 hover:text-md-on-error-container hover:bg-md-error-container"
+                :title="t.deleteSelected"
+                :disabled="!store.adminStatus.value || store.isBusy('deleteSelected')"
+                @click="store.deleteRules(row.items)"
+              >
+                <span class="i-material-symbols-delete-outline-rounded text-[16px]" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-else
+          class="p-4 m3-card flex flex-col gap-3 cursor-pointer transition-colors justify-between"
+          :class="selectedKeys.has(ruleKey(row.rule)) ? 'border-md-primary bg-md-primary-container/15' : 'hover:border-md-primary/40'"
+          @click="toggleRow(row.rule)"
+        >
+          <div class="flex flex-col gap-2.5">
+            <div class="flex gap-2 items-center justify-between">
+              <div class="text-[12px] font-mono flex flex-wrap gap-1.5 min-w-0 items-center">
+                <input
+                  type="checkbox"
+                  :checked="selectedKeys.has(ruleKey(row.rule))"
+                  class="accent-md-primary rounded shrink-0 h-4 w-4 cursor-pointer"
+                  @click.stop
+                  @change="toggleRow(row.rule)"
+                >
+                <span class="text-md-on-surface-variant">{{ row.rule.listen_addr }}</span>
+                <span class="text-md-on-primary-container font-semibold px-1.5 py-0.5 rounded-md bg-md-primary-container">
+                  :{{ row.rule.listen_port }}
+                </span>
+                <span class="i-material-symbols-arrow-right-alt-rounded text-[15px] text-md-on-surface-variant/70" />
+                <span :class="isOutdated(row.rule) ? 'text-md-warning font-semibold' : 'text-md-on-surface-variant'">
+                  {{ row.rule.connect_addr }}
+                </span>
+                <span class="text-md-on-surface font-semibold px-1.5 py-0.5 rounded-md bg-md-surface-container">
+                  :{{ row.rule.connect_port }}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                class="m3-icon-btn shrink-0 h-7 w-7"
+                :title="copiedRuleKey === ruleKey(row.rule) ? t.copied : t.copyIp"
+                @click.stop="copyEndpoint(row.rule)"
+              >
+                <span
+                  class="text-[14px]"
+                  :class="copiedRuleKey === ruleKey(row.rule) ? 'i-material-symbols-check-rounded text-md-success' : 'i-material-symbols-content-copy-rounded'"
+                />
+              </button>
+            </div>
+
+            <div class="flex flex-wrap gap-1.5 items-center">
+              <span
+                class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 items-center"
+                :class="row.rule.win_state === 'listening'
+                  ? 'bg-md-success-container text-md-on-success-container'
+                  : row.rule.win_state === 'port_conflict'
+                    ? 'bg-md-warning-container text-md-on-warning-container'
+                    : 'bg-md-error-container text-md-on-error-container'"
+              >
+                <span class="rounded-full bg-current h-1.5 w-1.5" />
+                {{ t.statusWin }} · {{ row.rule.win_state === 'listening' ? t.statusOpen : row.rule.win_state === 'port_conflict' ? `PID ${row.rule.conflict_pid}` : t.statusClosed }}
+              </span>
+
+              <span
+                class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 items-center"
+                :class="row.rule.wsl_running
+                  ? 'bg-md-success-container text-md-on-success-container'
+                  : 'bg-md-surface-container text-md-on-surface-variant'"
+              >
+                <span class="rounded-full bg-current h-1.5 w-1.5" />
+                {{ t.statusWsl }} · {{ row.rule.wsl_running ? t.statusRunning : t.statusNot }}
+              </span>
+
+              <span
+                v-if="row.rule.pinned"
+                class="text-[10px] text-md-on-primary-container font-semibold px-2 py-0.5 rounded-full bg-md-primary-container inline-flex gap-1 items-center"
+              >
+                <span class="i-material-symbols-keep-rounded text-[11px]" />
+                {{ t.pinnedBadge }}
+              </span>
+
+              <span
+                v-if="row.rule.source === 'auto'"
+                class="text-[10px] text-md-on-secondary-container font-semibold px-2 py-0.5 rounded-full bg-md-secondary-container"
+              >
+                Auto
+              </span>
+              <span
+                v-else
+                class="text-[10px] text-md-on-surface-variant font-medium px-2 py-0.5 rounded-full bg-md-surface-low"
+              >
+                Manual
+              </span>
+
+              <span
+                v-if="row.rule.transport === 'loopback_bridge'"
+                class="text-[10px] text-md-on-tertiary-container font-semibold px-2 py-0.5 rounded-full bg-md-tertiary-container"
+              >
+                127.0.0.1
+              </span>
+
+              <span
+                v-if="row.rule.avoided_from !== null"
+                class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container"
+              >
+                {{ formatMsg(t.avoidedFrom, { from: row.rule.avoided_from, to: row.rule.listen_port }) }}
+              </span>
+
+              <span
+                v-if="isOutdated(row.rule)"
+                class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container inline-flex gap-1 items-center"
+              >
+                <span class="i-material-symbols-warning-rounded text-[12px]" />
+                {{ t.ipMismatch }}
+              </span>
+
+              <span
+                v-if="row.rule.in_excluded_range"
+                class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container"
+              >
+                {{ t.excludedRangeLabel }}
+              </span>
+
+              <span
+                v-if="row.rule.pending_remove_in_secs !== null"
+                class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container"
+              >
+                {{ formatMsg(t.graceCountdown, { s: row.rule.pending_remove_in_secs }) }}
+              </span>
+
+              <span
+                v-for="dm in row.rule.docker_matches"
+                :key="`${dm.name}:${dm.host_port}`"
+                class="text-[10px] text-md-on-tertiary-container font-semibold px-2 py-0.5 rounded-full bg-md-tertiary-container inline-flex gap-1 items-center"
+              >
+                <span class="i-material-symbols-deployed-code-rounded text-[11px]" />
+                {{ dm.name }}
+              </span>
+            </div>
+          </div>
+
+          <div class="pt-2.5 border-t border-md-outline-variant/40 flex gap-2 items-center justify-between" @click.stop>
+            <div class="flex gap-2 items-center">
+              <M3Switch
+                :model-value="row.rule.firewall_open"
+                :disabled="!store.adminStatus.value || row.rule.transport === 'loopback_bridge'"
+                :loading="store.isBusy(`firewall:${row.rule.listen_port}`)"
+                :aria-label="row.rule.firewall_open ? t.blockLan : t.allowLan"
+                @toggle="store.toggleFirewall(row.rule)"
+              />
+              <span
+                class="text-[11px] font-medium"
+                :class="row.rule.firewall_open ? 'text-md-success' : 'text-md-on-surface-variant'"
+              >
+                {{ row.rule.firewall_open ? t.lanAllowed : t.lanBlocked }}
+              </span>
+            </div>
+
+            <div class="flex gap-1 items-center">
+              <button
+                v-if="row.rule.transport === 'netsh'"
+                type="button"
+                class="m3-icon-btn h-7 w-7"
+                :class="row.rule.pinned ? 'text-md-primary bg-md-primary-container/60' : ''"
+                :title="row.rule.pinned ? t.unpinRule : t.pinRule"
+                :disabled="store.isBusy(`pin-rule:${row.rule.listen_addr}:${row.rule.listen_port}`)"
+                @click="store.togglePinRule(row.rule)"
+              >
+                <span
+                  class="text-[15px]"
+                  :class="row.rule.pinned ? 'i-material-symbols-keep-rounded' : 'i-material-symbols-keep-outline-rounded'"
+                />
+              </button>
+
+              <button
+                v-if="row.rule.source === 'auto' && row.rule.transport === 'netsh'"
+                type="button"
+                class="m3-icon-btn h-7 w-7"
+                :title="t.promoteToManual"
+                :disabled="!store.adminStatus.value"
+                @click="store.promoteAutoToManual(row.rule.listen_addr, Number(row.rule.listen_port))"
+              >
+                <span class="i-material-symbols-lock-rounded text-[15px]" />
+              </button>
+
+              <button
+                v-if="isOutdated(row.rule)"
+                type="button"
+                class="text-[11px] text-md-on-warning-container font-semibold px-2.5 rounded-full bg-md-warning-container inline-flex gap-1 h-7 cursor-pointer items-center disabled:opacity-40 hover:brightness-97"
+                :disabled="!store.adminStatus.value || store.isBusy(`sync:${ruleKey(row.rule)}`)"
+                :title="t.syncRule"
+                @click="store.syncRulesToWslIp([row.rule])"
+              >
+                <span
+                  class="text-[13px]"
+                  :class="store.isBusy(`sync:${ruleKey(row.rule)}`) ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-sync-rounded'"
+                />
+                <span>{{ t.syncRule }}</span>
+              </button>
+
+              <button
+                v-if="row.rule.transport === 'netsh'"
+                type="button"
+                class="m3-icon-btn h-7 w-7 hover:text-md-on-error-container hover:bg-md-error-container"
+                :title="t.deleteRule"
+                :disabled="!store.adminStatus.value || store.isBusy(`delete:${ruleKey(row.rule)}`)"
+                @click="store.deleteRule(row.rule)"
+              >
+                <span
+                  class="text-[16px]"
+                  :class="store.isBusy(`delete:${ruleKey(row.rule)}`) ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-delete-outline-rounded'"
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
     </div>
   </section>
 </template>

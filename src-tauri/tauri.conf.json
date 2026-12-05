@@ -14,24 +14,12 @@
       {
         "label": "main",
         "title": "WSLForward",
-        "width": 1120,
-        "height": 740,
+        "width": 1200,
+        "height": 760,
         "minWidth": 860,
         "minHeight": 580,
         "center": true,
         "decorations": false
-      },
-      {
-        "label": "tray-popover",
-        "url": "/?view=popover",
-        "title": "WSLForward Quick Panel",
-        "width": 360,
-        "height": 480,
-        "resizable": false,
-        "decorations": false,
-        "visible": false,
-        "alwaysOnTop": true,
-        "skipTaskbar": true
       }
     ],
     "security": {

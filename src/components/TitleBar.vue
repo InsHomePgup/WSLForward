@@ -89,60 +89,64 @@ onUnmounted(() => {
       <button
         v-if="updater.availableUpdate.value"
         type="button"
-        class="text-[11px] text-md-on-primary font-semibold mr-1 px-2.5 rounded-full bg-md-primary inline-flex gap-1 h-7 cursor-pointer transition-all items-center disabled:opacity-60 hover:brightness-105"
+        class="text-[11px] text-md-on-primary font-semibold mr-1 px-2.5 rounded-full bg-md-primary inline-flex gap-1.5 h-7 cursor-pointer transition-all items-center disabled:opacity-60 hover:brightness-105"
         :title="formatMsg(t.updateAvailable, { version: updater.availableUpdate.value.version })"
         :disabled="updater.downloading.value"
-        @click="updater.installUpdate()"
+        @click="updater.openUpdateDialog(false)"
       >
         <span
           class="text-[14px]"
           :class="updater.downloading.value ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-system-update-alt-rounded'"
         />
-        <span>{{ updater.downloading.value ? formatMsg(t.downloadingUpdate, { pct: updater.progressPercent.value }) : `v${updater.availableUpdate.value.version}` }}</span>
+        <span>{{ updater.downloading.value ? formatMsg(t.downloadingUpdate, { pct: updater.progressPercent.value }) : `${t.updateNow} · v${updater.availableUpdate.value.version}` }}</span>
       </button>
 
       <button
         v-else
         type="button"
-        class="m3-icon-btn"
+        class="text-[11px] text-md-on-surface-variant font-medium px-2.5 rounded-full inline-flex gap-1.5 h-7 cursor-pointer transition-colors items-center hover:text-md-on-surface hover:bg-md-on-surface/8"
         :title="updater.checking.value ? t.checkingUpdate : t.checkUpdate"
         :disabled="updater.checking.value"
-        @click="updater.checkForUpdate(false)"
+        @click="updater.openUpdateDialog(true)"
       >
         <span
-          class="text-[18px]"
+          class="text-[15px]"
           :class="updater.checking.value ? 'i-material-symbols-progress-activity animate-spin text-md-primary' : 'i-material-symbols-system-update-alt-rounded'"
         />
+        <span>{{ updater.checking.value ? t.checkingUpdate : t.checkUpdate }}</span>
       </button>
 
       <button
         type="button"
-        class="m3-icon-btn"
+        class="text-[11px] text-md-on-surface-variant font-medium px-2.5 rounded-full inline-flex gap-1.5 h-7 cursor-pointer transition-colors items-center hover:text-md-on-surface hover:bg-md-on-surface/8 disabled:opacity-45"
         :title="t.refresh"
         :disabled="store.isBusy('refresh')"
         @click="store.refresh(true)"
       >
         <span
-          class="i-material-symbols-refresh-rounded text-[18px]"
+          class="i-material-symbols-refresh-rounded text-[15px]"
           :class="store.isBusy('refresh') ? 'animate-spin text-md-primary' : ''"
         />
+        <span>{{ t.refresh }}</span>
       </button>
 
       <button
         type="button"
-        class="m3-icon-btn"
+        class="text-[11px] text-md-on-surface-variant font-medium px-2.5 rounded-full inline-flex gap-1.5 h-7 cursor-pointer transition-colors items-center hover:text-md-on-surface hover:bg-md-on-surface/8"
         :title="themeTitle"
         @click="cycleTheme"
       >
-        <span :class="themeIcon" class="text-[18px]" />
+        <span :class="themeIcon" class="text-[15px]" />
+        <span>{{ themeTitle }}</span>
       </button>
 
       <button
         type="button"
-        class="text-[11px] text-md-on-surface-variant font-medium px-2.5 rounded-full h-7 cursor-pointer transition-colors hover:text-md-on-surface hover:bg-md-on-surface/8"
+        class="text-[11px] text-md-on-surface-variant font-medium px-2.5 rounded-full inline-flex gap-1.5 h-7 cursor-pointer transition-colors items-center hover:text-md-on-surface hover:bg-md-on-surface/8"
         @click="setLocale(locale === 'en' ? 'zh-CN' : 'en')"
       >
-        {{ locale === 'en' ? '中文' : 'EN' }}
+        <span class="i-material-symbols-translate-rounded text-[14px]" />
+        <span>{{ locale === 'en' ? '中文' : 'English' }}</span>
       </button>
 
       <div class="mx-1 bg-md-outline-variant/60 h-4 w-px" />

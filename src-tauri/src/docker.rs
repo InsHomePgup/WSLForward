@@ -90,9 +90,7 @@ pub fn gather_docker_containers() -> (Vec<DockerContainer>, Vec<String>) {
                     "[docker] `{label}` -> {detail}, {} containers found",
                     containers.len()
                 ));
-                if !containers.is_empty() {
-                    return (containers, log);
-                }
+                return (containers, log);
             }
             None => {
                 log.push(format!("[docker] `{label}` -> failed: {detail}"));

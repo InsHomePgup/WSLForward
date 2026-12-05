@@ -5,6 +5,7 @@ import type {
   BatchRuleSpec,
   BatchSummary,
   ConsoleEntry,
+  CustomPanelId,
   DeleteRuleTarget,
   DiscoveredService,
   DockerContainer,
@@ -30,6 +31,38 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+export function isViteService(s: DiscoveredService): boolean {
+  return (
+    s.framework === 'vite'
+    || (s.process_name ?? '').toLowerCase().includes('vite')
+    || s.service_name.toLowerCase().includes('vite')
+  )
+}
+
+const VALID_CUSTOM_PANELS = new Set<CustomPanelId>([
+  'vite',
+  'docker',
+  'frontend',
+  'backend',
+  'database',
+  'ai_tools',
+])
+
+function loadCustomPanels(): CustomPanelId[] {
+  try {
+    const raw = localStorage.getItem('wslforward-custom-panels')
+    if (!raw)
+      return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed))
+      return []
+    return parsed.filter((x): x is CustomPanelId => typeof x === 'string' && VALID_CUSTOM_PANELS.has(x as CustomPanelId))
+  }
+  catch {
+    return []
+  }
+}
+
 const services = ref<DiscoveredService[]>([])
 const rules = ref<PortProxyRule[]>([])
 const policies = ref<AutoForwardPolicy[]>([])
@@ -41,6 +74,8 @@ const settings = ref<AppSettings>({
   emergency_stop: false,
   minimize_to_tray: false,
   close_behavior: 'direct_exit',
+  show_tray_icon: true,
+  launch_at_login_background: false,
   cleanup_auto_on_exit: false,
   auto_cleanup_idle_rules: true,
 })
@@ -57,7 +92,8 @@ const lastUpdated = ref('')
 const consoleLogs = ref<ConsoleEntry[]>([])
 const busyKeys = ref<Set<string>>(new Set())
 
-const activeNav = ref<NavTab>('services')
+const activeNav = ref<NavTab>('rules')
+const enabledCustomPanels = ref<CustomPanelId[]>(loadCustomPanels())
 const rulesSearchQuery = ref('')
 const emergencyConfirmOpen = ref(false)
 
@@ -69,6 +105,17 @@ let initialized = false
 export function useForwardStore() {
   const { t } = useI18n()
   const { showToast } = useToast()
+
+  function toggleCustomPanel(id: CustomPanelId) {
+    const exists = enabledCustomPanels.value.includes(id)
+    const next = exists
+      ? enabledCustomPanels.value.filter(p => p !== id)
+      : [...enabledCustomPanels.value, id]
+    enabledCustomPanels.value = next
+    localStorage.setItem('wslforward-custom-panels', JSON.stringify(next))
+    if (exists && activeNav.value === `panel:${id}`)
+      activeNav.value = 'services'
+  }
 
   function clog(msg: string, level: ConsoleEntry['level'] = 'info') {
     consoleLogs.value = [
@@ -111,7 +158,7 @@ export function useForwardStore() {
   })
 
   const idleRules = computed(() =>
-    rules.value.filter(r => r.transport === 'netsh' && !r.wsl_running),
+    rules.value.filter(r => r.transport === 'netsh' && !r.wsl_running && !r.pinned),
   )
 
   const forwardedConnectPorts = computed(() => {
@@ -169,14 +216,14 @@ export function useForwardStore() {
     })
   }
 
-  async function refresh(notify = false, refreshSources = true) {
+  async function refresh(notify = false, refreshSources = true, fastFirst = false) {
     await withBusy('refresh', async () => {
       if (!isTauriRuntime()) {
         lastUpdated.value = new Date().toLocaleTimeString()
         return
       }
       try {
-        const data = await invoke<HubSnapshot>('get_hub_snapshot', { refreshSources })
+        const data = await invoke<HubSnapshot>('get_hub_snapshot', { refreshSources, fastFirst })
         applySnapshot(data)
         for (const err of data.errors)
           clog(err, 'error')
@@ -253,6 +300,31 @@ export function useForwardStore() {
       catch (e) {
         const msg = String(e)
         clog(`Batch visibility update failed: ${msg}`, 'error')
+        showToast(msg, 'error')
+      }
+    })
+  }
+
+  async function togglePinRule(rule: PortProxyRule) {
+    const lp = Number(rule.listen_port)
+    const cp = Number(rule.connect_port)
+    if (!lp || !cp)
+      return
+    const key = `pin-rule:${rule.listen_addr}:${rule.listen_port}`
+    await withBusy(key, async () => {
+      try {
+        const pinnedNow = await invoke<boolean>('toggle_pin_rule', {
+          listenAddr: rule.listen_addr,
+          listenPort: lp,
+          connectPort: cp,
+          allowLan: rule.firewall_open,
+        })
+        showToast(formatMsg(pinnedNow ? t.value.toastRulePinned : t.value.toastRuleUnpinned, { port: lp }), pinnedNow ? 'success' : 'info')
+        await refresh(false, false)
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Pin rule toggle failed: ${msg}`, 'error')
         showToast(msg, 'error')
       }
     })
@@ -682,13 +754,6 @@ export function useForwardStore() {
     if (!initialized) {
       initialized = true
       if (isTauriRuntime()) {
-        try {
-          adminStatus.value = await invoke<boolean>('is_admin')
-        }
-        catch {
-          adminStatus.value = false
-        }
-        await refresh(false, true)
         unlistenPortProxy = await listen('portproxy-changed', () => {
           refresh(false, true)
         })
@@ -698,6 +763,16 @@ export function useForwardStore() {
         unlistenConfirmEmergency = await listen('confirm-emergency-stop', () => {
           emergencyConfirmOpen.value = true
         })
+        await Promise.all([
+          invoke<boolean>('is_admin')
+            .then((v) => {
+              adminStatus.value = v
+            })
+            .catch(() => {
+              adminStatus.value = false
+            }),
+          refresh(false, false, true),
+        ])
       }
       else {
         lastUpdated.value = new Date().toLocaleTimeString()
@@ -733,6 +808,7 @@ export function useForwardStore() {
     lastUpdated,
     consoleLogs,
     activeNav,
+    enabledCustomPanels,
     rulesSearchQuery,
     emergencyConfirmOpen,
     outdatedRules,
@@ -740,12 +816,14 @@ export function useForwardStore() {
     forwardedConnectPorts,
     errorCount,
     isBusy,
+    toggleCustomPanel,
     clog,
     clearLogs,
     detectIp,
     refresh,
     setServiceVisibility,
     setServicesVisibilityBatch,
+    togglePinRule,
     togglePin,
     updatePinnedAlias,
     promoteAutoToManual,

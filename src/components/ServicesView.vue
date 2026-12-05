@@ -2,8 +2,13 @@
 import type { DiscoveredService, ServiceCategory, ServiceVisibility } from '../types'
 import { useClipboard } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
-import { useForwardStore } from '../composables/useForwardStore'
+import { isViteService, useForwardStore } from '../composables/useForwardStore'
 import { formatMsg, useI18n } from '../i18n'
+
+const props = defineProps<{
+  lockedCategory?: 'vite' | ServiceCategory | null
+  panelTitle?: string
+}>()
 
 const emit = defineEmits<{
   (e: 'openAddRule'): void
@@ -35,17 +40,21 @@ function setViewMode(mode: ViewMode) {
   localStorage.setItem('wslforward-services-view', mode)
 }
 
-function isViteService(s: DiscoveredService): boolean {
-  return (
-    s.framework === 'vite'
-    || (s.process_name ?? '').toLowerCase().includes('vite')
-    || s.service_name.toLowerCase().includes('vite')
-  )
-}
-
 function isDockerService(s: DiscoveredService): boolean {
   return Boolean(s.docker_container || s.docker_project) || s.category === 'docker'
 }
+
+const scopedServices = computed(() => {
+  if (props.lockedCategory === 'vite')
+    return store.services.value.filter(isViteService)
+  if (props.lockedCategory)
+    return store.services.value.filter(s => s.category === props.lockedCategory)
+  return store.services.value
+})
+
+watch(() => props.lockedCategory, () => {
+  selectedIds.value = new Set()
+})
 
 const categoryCounts = computed(() => {
   const services = store.services.value
@@ -94,27 +103,29 @@ function categoryBadgeLabel(cat: ServiceCategory): string {
 }
 
 const lanExposedCount = computed(() =>
-  store.services.value.filter(s => s.visibility === 'lan').length,
+  scopedServices.value.filter(s => s.visibility === 'lan').length,
 )
 const localOnlyCount = computed(() =>
-  store.services.value.filter(s => s.visibility === 'local').length,
+  scopedServices.value.filter(s => s.visibility === 'local').length,
 )
 const unforwardedCount = computed(() =>
-  store.services.value.filter(s => s.visibility === 'stopped').length,
+  scopedServices.value.filter(s => s.visibility === 'stopped').length,
 )
 const conflictCount = computed(() =>
-  store.services.value.filter(s => s.win_state === 'port_conflict' || s.in_excluded_range || s.avoided_from !== null).length,
+  scopedServices.value.filter(s => s.win_state === 'port_conflict' || s.in_excluded_range || s.avoided_from !== null).length,
 )
 
 const filteredServices = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
-  return store.services.value.filter((s) => {
-    if (categoryFilter.value === 'vite' && !isViteService(s))
-      return false
-    if (categoryFilter.value === 'docker' && !isDockerService(s))
-      return false
-    if (categoryFilter.value !== 'all' && categoryFilter.value !== 'vite' && categoryFilter.value !== 'docker' && s.category !== categoryFilter.value)
-      return false
+  return scopedServices.value.filter((s) => {
+    if (!props.lockedCategory) {
+      if (categoryFilter.value === 'vite' && !isViteService(s))
+        return false
+      if (categoryFilter.value === 'docker' && !isDockerService(s))
+        return false
+      if (categoryFilter.value !== 'all' && categoryFilter.value !== 'vite' && categoryFilter.value !== 'docker' && s.category !== categoryFilter.value)
+        return false
+    }
 
     if (statusFilter.value === 'unforwarded' && s.visibility !== 'stopped')
       return false
@@ -308,7 +319,7 @@ async function confirmEmergencyStop() {
       <div>
         <div class="flex gap-2.5 items-center">
           <h1 class="text-[20px] text-md-on-surface tracking-tight font-semibold m-0">
-            {{ t.servicesTitle }}
+            {{ props.lockedCategory && props.panelTitle ? props.panelTitle : t.servicesTitle }}
           </h1>
           <span
             class="text-[11px] font-medium px-2 py-0.5 border border-md-outline-variant/40 rounded-md inline-flex gap-1.5 cursor-default select-none items-center"
@@ -319,7 +330,7 @@ async function confirmEmergencyStop() {
           </span>
         </div>
         <p class="text-[12px] text-md-on-surface-variant m-0 mt-0.5">
-          {{ t.servicesSubtitle }}
+          {{ props.lockedCategory && props.panelTitle ? formatMsg(t.panelScopedSubtitle, { name: props.panelTitle }) : t.servicesSubtitle }}
         </p>
       </div>
 
@@ -327,7 +338,7 @@ async function confirmEmergencyStop() {
         <div class="px-2.5 py-1 border border-md-outline-variant/40 rounded-xl bg-md-surface-low/80 flex gap-3 cursor-default select-none items-center">
           <div class="flex gap-1.5 items-center">
             <span class="text-[11px] text-md-on-surface-variant">{{ t.kpiServices }}</span>
-            <span class="text-[12px] text-md-on-surface font-semibold tabular-nums">{{ store.services.value.length }}</span>
+            <span class="text-[12px] text-md-on-surface font-semibold tabular-nums">{{ scopedServices.length }}</span>
           </div>
           <span class="bg-md-outline-variant/50 h-3.5 w-px" />
           <div class="flex gap-1.5 items-center">
@@ -406,7 +417,10 @@ async function confirmEmergencyStop() {
             </button>
           </div>
 
-          <div class="p-0.5 border border-md-outline-variant/50 rounded-full bg-md-surface-low inline-flex flex-wrap gap-0.5 items-center">
+          <div
+            v-if="!props.lockedCategory"
+            class="p-0.5 border border-md-outline-variant/50 rounded-full bg-md-surface-low inline-flex flex-wrap gap-0.5 items-center"
+          >
             <button
               v-for="cat in categoryTabs"
               :key="cat[0]"
@@ -476,11 +490,11 @@ async function confirmEmergencyStop() {
         <div class="flex flex-wrap gap-1.5 items-center">
           <button
             v-for="tab in ([
-              ['all', t.filterAll, store.services.value.length],
+              ['all', t.filterAll, scopedServices.length],
               ['unforwarded', t.filterUnforwarded, unforwardedCount],
               ['local', t.filterLocal, localOnlyCount],
               ['lan', t.filterLan, lanExposedCount],
-              ['pinned', t.filterPinned, store.services.value.filter(s => s.pinned).length],
+              ['pinned', t.filterPinned, scopedServices.filter(s => s.pinned).length],
               ['conflict', t.filterConflict, conflictCount],
             ] as [StatusFilter, string, number][])"
             :key="tab[0]"
@@ -539,7 +553,7 @@ async function confirmEmergencyStop() {
     </div>
 
     <div
-      v-if="store.services.value.length === 0"
+      v-if="scopedServices.length === 0"
       class="p-8 text-center m3-card flex flex-1 flex-col items-center justify-center"
     >
       <div class="text-md-primary mb-3 rounded-2xl bg-md-primary-container/60 flex h-14 w-14 items-center justify-center">
@@ -603,16 +617,16 @@ async function confirmEmergencyStop() {
                   @change="toggleSelectAll"
                 >
               </th>
-              <th class="px-3 py-2.5">
+              <th class="px-3 py-2.5 whitespace-nowrap">
                 {{ t.colService }}
               </th>
-              <th class="px-3 py-2.5">
+              <th class="px-3 py-2.5 whitespace-nowrap">
                 {{ t.colPort }}
               </th>
-              <th class="px-3 py-2.5">
+              <th class="px-3 py-2.5 whitespace-nowrap">
                 {{ t.colCurrentStatus }}
               </th>
-              <th class="px-4 py-2.5 text-right">
+              <th class="px-4 py-2.5 text-right whitespace-nowrap">
                 {{ t.colQuickActions }}
               </th>
             </tr>
@@ -711,7 +725,7 @@ async function confirmEmergencyStop() {
                 </div>
               </td>
 
-              <td class="px-4 py-2.5 text-right" @click.stop>
+              <td class="px-4 py-2.5 text-right whitespace-nowrap" @click.stop>
                 <div class="inline-flex gap-1.5 items-center justify-end">
                   <template v-if="svc.visibility === 'stopped'">
                     <button

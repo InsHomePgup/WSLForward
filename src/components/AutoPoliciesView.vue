@@ -212,65 +212,6 @@ async function confirmDelete() {
           </div>
         </div>
       </div>
-
-      <div class="p-4 m3-card flex flex-col gap-3">
-        <h2 class="text-[13px] text-md-on-surface font-semibold m-0">
-          {{ t.traySettingsTitle }}
-        </h2>
-
-        <div class="flex items-center justify-between">
-          <span class="text-[12px] text-md-on-surface">{{ t.autoCleanupIdleLabel }}</span>
-          <M3Switch
-            :model-value="store.settings.value.auto_cleanup_idle_rules"
-            :disabled="store.isBusy('updateSettings')"
-            :aria-label="t.autoCleanupIdleLabel"
-            @toggle="store.updateSettings({ ...store.settings.value, auto_cleanup_idle_rules: !store.settings.value.auto_cleanup_idle_rules })"
-          />
-        </div>
-
-        <div class="flex flex-col gap-1.5">
-          <div class="flex gap-2 items-center justify-between">
-            <span class="text-[12px] text-md-on-surface">{{ t.closeBehaviorLabel }}</span>
-            <div class="bg-md-surface-container-highest p-0.5 border border-md-outline-variant/60 rounded-lg flex">
-              <button
-                type="button"
-                class="text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors"
-                :class="store.settings.value.close_behavior === 'direct_exit'
-                  ? 'bg-md-primary text-md-on-primary shadow-sm'
-                  : 'text-md-on-surface-variant hover:text-md-on-surface'"
-                :disabled="store.isBusy('updateSettings')"
-                @click="store.updateSettings({ ...store.settings.value, close_behavior: 'direct_exit', minimize_to_tray: false })"
-              >
-                {{ t.closeDirectExit }}
-              </button>
-              <button
-                type="button"
-                class="text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors"
-                :class="store.settings.value.close_behavior === 'minimize_to_tray'
-                  ? 'bg-md-primary text-md-on-primary shadow-sm'
-                  : 'text-md-on-surface-variant hover:text-md-on-surface'"
-                :disabled="store.isBusy('updateSettings')"
-                @click="store.updateSettings({ ...store.settings.value, close_behavior: 'minimize_to_tray', minimize_to_tray: true })"
-              >
-                {{ t.closeMinimizeTray }}
-              </button>
-            </div>
-          </div>
-          <p class="text-[11px] text-md-on-surface-variant/80 m-0">
-            {{ t.closeBehaviorHint }}
-          </p>
-        </div>
-
-        <div class="flex items-center justify-between">
-          <span class="text-[12px] text-md-on-surface">{{ t.cleanupOnExitLabel }}</span>
-          <M3Switch
-            :model-value="store.settings.value.cleanup_auto_on_exit"
-            :disabled="store.isBusy('updateSettings')"
-            :aria-label="t.cleanupOnExitLabel"
-            @toggle="store.updateSettings({ ...store.settings.value, cleanup_auto_on_exit: !store.settings.value.cleanup_auto_on_exit })"
-          />
-        </div>
-      </div>
     </div>
 
     <Teleport to="body">

@@ -67,6 +67,14 @@ pub struct PinnedService {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PinnedRule {
+    pub listen_addr: String,
+    pub listen_port: u16,
+    pub connect_port: u16,
+    pub allow_lan: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ManagedRuleRecord {
     pub listen_addr: String,
     pub listen_port: u16,
@@ -98,6 +106,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    #[serde(default)]
+    pub launch_at_login_background: bool,
     pub cleanup_auto_on_exit: bool,
     #[serde(default = "default_true")]
     pub auto_cleanup_idle_rules: bool,
@@ -110,6 +122,8 @@ impl Default for AppSettings {
             emergency_stop: false,
             minimize_to_tray: false,
             close_behavior: CloseBehavior::DirectExit,
+            show_tray_icon: true,
+            launch_at_login_background: false,
             cleanup_auto_on_exit: false,
             auto_cleanup_idle_rules: true,
         }
@@ -120,6 +134,8 @@ impl Default for AppSettings {
 pub struct PolicyFileData {
     pub policies: Vec<AutoForwardPolicy>,
     pub pinned: Vec<PinnedService>,
+    #[serde(default)]
+    pub pinned_rules: Vec<PinnedRule>,
     pub settings: AppSettings,
 }
 

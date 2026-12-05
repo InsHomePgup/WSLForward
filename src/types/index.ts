@@ -33,6 +33,7 @@ export interface PortProxyRule {
   in_excluded_range: boolean
   avoided_from: number | null
   pending_remove_in_secs: number | null
+  pinned: boolean
 }
 
 export interface DockerPort {
@@ -127,6 +128,8 @@ export interface AppSettings {
   emergency_stop: boolean
   minimize_to_tray: boolean
   close_behavior: CloseBehavior
+  show_tray_icon: boolean
+  launch_at_login_background: boolean
   cleanup_auto_on_exit: boolean
   auto_cleanup_idle_rules: boolean
 }
@@ -189,9 +192,15 @@ export interface SyncSummary {
   failed: string[]
 }
 
-export type NavTab = 'services' | 'policies' | 'rules' | 'docker' | 'console'
+export type CustomPanelId = 'vite' | 'docker' | 'frontend' | 'backend' | 'database' | 'ai_tools'
+export type NavTab = 'rules' | 'services' | 'policies' | 'console' | 'settings' | `panel:${CustomPanelId}`
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error'
+
+export interface SystemFontInfo {
+  name: string
+  supports_cjk: boolean
+}
 
 export interface ToastItem {
   id: number
