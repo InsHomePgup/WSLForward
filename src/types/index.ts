@@ -4,6 +4,8 @@ export type RuleSource = 'manual' | 'auto'
 export type RuleTransport = 'netsh' | 'loopback_bridge'
 export type WinPortState = 'listening' | 'port_conflict' | 'closed'
 export type WatcherStatus = 'running' | 'sleeping' | 'paused'
+export type ServiceCategory = 'frontend' | 'docker' | 'backend' | 'database' | 'ai_tools' | 'other'
+export type CloseBehavior = 'direct_exit' | 'minimize_to_tray'
 
 export interface DockerMatch {
   name: string
@@ -54,12 +56,22 @@ export interface WslDistroInfo {
   port_count: number
 }
 
+export interface ServiceVisibilityItem {
+  distro: string
+  connect_port: number
+  alias: string | null
+  service_name: string | null
+}
+
 export interface DiscoveredService {
   id: string
   distro: string
   service_name: string
   alias: string | null
   process_name: string | null
+  framework: string | null
+  category: ServiceCategory
+  project_dir: string | null
   docker_container: string | null
   docker_project: string | null
   connect_addr: string
@@ -114,6 +126,7 @@ export interface AppSettings {
   auto_forward_paused: boolean
   emergency_stop: boolean
   minimize_to_tray: boolean
+  close_behavior: CloseBehavior
   cleanup_auto_on_exit: boolean
   auto_cleanup_idle_rules: boolean
 }

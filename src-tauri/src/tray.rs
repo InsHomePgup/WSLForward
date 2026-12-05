@@ -163,11 +163,19 @@ pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent, state: &
             let minimize_to_tray = state
                 .policy_store
                 .try_read()
-                .map(|g| g.data.settings.minimize_to_tray)
-                .unwrap_or(true);
+                .map(|g| g.data.settings.close_behavior == crate::policy::CloseBehavior::MinimizeToTray)
+                .unwrap_or(false);
+            api.prevent_close();
             if minimize_to_tray {
-                api.prevent_close();
                 let _ = window.hide();
+            } else {
+                let _ = window.hide();
+                let app_c = window.app_handle().clone();
+                let st = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    st.cleanup_on_exit().await;
+                    app_c.exit(0);
+                });
             }
         }
     } else if label == "tray-popover" {

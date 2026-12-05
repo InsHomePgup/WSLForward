@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import type { DiscoveredService, ServiceVisibility } from '../types'
+import type { DiscoveredService, ServiceCategory, ServiceVisibility } from '../types'
 import { useClipboard } from '@vueuse/core'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useForwardStore } from '../composables/useForwardStore'
 import { formatMsg, useI18n } from '../i18n'
 
@@ -10,23 +10,97 @@ const emit = defineEmits<{
   (e: 'openAddPolicy'): void
 }>()
 
-type ServiceFilter = 'all' | 'lan' | 'local' | 'auto' | 'manual' | 'pinned' | 'conflict'
+type CategoryFilter = 'all' | 'vite' | ServiceCategory
+type StatusFilter = 'all' | 'unforwarded' | 'local' | 'lan' | 'pinned' | 'conflict'
+type ViewMode = 'card' | 'list'
 
 const { t } = useI18n()
 const store = useForwardStore()
 const { copy } = useClipboard()
 
+const storedView = localStorage.getItem('wslforward-services-view')
+const viewMode = ref<ViewMode>(storedView === 'list'
+  ? 'list'
+  : 'card')
 const searchQuery = ref('')
-const filterMode = ref<ServiceFilter>('all')
+const categoryFilter = ref<CategoryFilter>('all')
+const statusFilter = ref<StatusFilter>('all')
+const selectedIds = ref<Set<string>>(new Set())
 const copiedKey = ref('')
 const editingAliasId = ref<string | null>(null)
 const aliasDraft = ref('')
 
+function setViewMode(mode: ViewMode) {
+  viewMode.value = mode
+  localStorage.setItem('wslforward-services-view', mode)
+}
+
+function isViteService(s: DiscoveredService): boolean {
+  return (
+    s.framework === 'vite'
+    || (s.process_name ?? '').toLowerCase().includes('vite')
+    || s.service_name.toLowerCase().includes('vite')
+  )
+}
+
+function isDockerService(s: DiscoveredService): boolean {
+  return Boolean(s.docker_container || s.docker_project) || s.category === 'docker'
+}
+
+const categoryCounts = computed(() => {
+  const services = store.services.value
+  return {
+    all: services.length,
+    vite: services.filter(isViteService).length,
+    frontend: services.filter(s => s.category === 'frontend').length,
+    docker: services.filter(isDockerService).length,
+    backend: services.filter(s => s.category === 'backend').length,
+    database: services.filter(s => s.category === 'database').length,
+    ai_tools: services.filter(s => s.category === 'ai_tools').length,
+    other: services.filter(s => s.category === 'other').length,
+  }
+})
+
+const categoryTabs = computed(() => {
+  const c = categoryCounts.value
+  const allTabs: [CategoryFilter, string, number][] = [
+    ['all', t.value.catAll, c.all],
+    ['vite', t.value.catVite, c.vite],
+    ['frontend', t.value.catFrontend, c.frontend],
+    ['docker', t.value.catDocker, c.docker],
+    ['backend', t.value.catBackend, c.backend],
+    ['database', t.value.catDatabase, c.database],
+    ['ai_tools', t.value.catAiTools, c.ai_tools],
+    ['other', t.value.catOther, c.other],
+  ]
+  return allTabs.filter(([key, , count]) => key === 'all' || count > 0 || categoryFilter.value === key)
+})
+
+function categoryBadgeLabel(cat: ServiceCategory): string {
+  switch (cat) {
+    case 'frontend':
+      return t.value.catFrontend
+    case 'docker':
+      return t.value.catDocker
+    case 'backend':
+      return t.value.catBackend
+    case 'database':
+      return t.value.catDatabase
+    case 'ai_tools':
+      return t.value.catAiTools
+    default:
+      return t.value.catOther
+  }
+}
+
 const lanExposedCount = computed(() =>
   store.services.value.filter(s => s.visibility === 'lan').length,
 )
-const autoManagedCount = computed(() =>
-  store.services.value.filter(s => s.source === 'auto' && s.visibility !== 'stopped').length,
+const localOnlyCount = computed(() =>
+  store.services.value.filter(s => s.visibility === 'local').length,
+)
+const unforwardedCount = computed(() =>
+  store.services.value.filter(s => s.visibility === 'stopped').length,
 )
 const conflictCount = computed(() =>
   store.services.value.filter(s => s.win_state === 'port_conflict' || s.in_excluded_range || s.avoided_from !== null).length,
@@ -35,23 +109,31 @@ const conflictCount = computed(() =>
 const filteredServices = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return store.services.value.filter((s) => {
-    if (filterMode.value === 'lan' && s.visibility !== 'lan')
+    if (categoryFilter.value === 'vite' && !isViteService(s))
       return false
-    if (filterMode.value === 'local' && s.visibility !== 'local')
+    if (categoryFilter.value === 'docker' && !isDockerService(s))
       return false
-    if (filterMode.value === 'auto' && s.source !== 'auto')
+    if (categoryFilter.value !== 'all' && categoryFilter.value !== 'vite' && categoryFilter.value !== 'docker' && s.category !== categoryFilter.value)
       return false
-    if (filterMode.value === 'manual' && s.source !== 'manual')
+
+    if (statusFilter.value === 'unforwarded' && s.visibility !== 'stopped')
       return false
-    if (filterMode.value === 'pinned' && !s.pinned)
+    if (statusFilter.value === 'local' && s.visibility !== 'local')
       return false
-    if (filterMode.value === 'conflict' && s.win_state !== 'port_conflict' && !s.in_excluded_range && s.avoided_from === null)
+    if (statusFilter.value === 'lan' && s.visibility !== 'lan')
       return false
+    if (statusFilter.value === 'pinned' && !s.pinned)
+      return false
+    if (statusFilter.value === 'conflict' && s.win_state !== 'port_conflict' && !s.in_excluded_range && s.avoided_from === null)
+      return false
+
     if (!q)
       return true
     return (
       s.service_name.toLowerCase().includes(q)
       || (s.alias ?? '').toLowerCase().includes(q)
+      || (s.framework ?? '').toLowerCase().includes(q)
+      || (s.project_dir ?? '').toLowerCase().includes(q)
       || (s.process_name ?? '').toLowerCase().includes(q)
       || (s.docker_container ?? '').toLowerCase().includes(q)
       || (s.docker_project ?? '').toLowerCase().includes(q)
@@ -93,13 +175,92 @@ const groupedServices = computed(() => {
   return Array.from(groups.entries()).map(([key, g]) => ({ key, ...g }))
 })
 
+watch(() => store.services.value, (nextList) => {
+  const valid = new Set(nextList.map(s => s.id))
+  const cleaned = new Set<string>()
+  for (const id of selectedIds.value) {
+    if (valid.has(id))
+      cleaned.add(id)
+  }
+  selectedIds.value = cleaned
+})
+
+const allFilteredSelected = computed(() =>
+  filteredServices.value.length > 0 && filteredServices.value.every(s => selectedIds.value.has(s.id)),
+)
+
+const selectedServices = computed(() =>
+  store.services.value.filter(s => selectedIds.value.has(s.id)),
+)
+
+const filteredUnforwardedServices = computed(() =>
+  filteredServices.value.filter(s => s.visibility === 'stopped'),
+)
+
+const batchLocalCount = computed(() =>
+  selectedServices.value.filter(s => s.visibility !== 'local').length,
+)
+
+const batchLanCount = computed(() =>
+  selectedServices.value.filter(s => s.visibility !== 'lan').length,
+)
+
+const batchStopCount = computed(() =>
+  selectedServices.value.filter(s => s.visibility !== 'stopped').length,
+)
+
+function selectUnforwarded() {
+  const next = new Set(selectedIds.value)
+  for (const s of filteredUnforwardedServices.value)
+    next.add(s.id)
+  selectedIds.value = next
+}
+
+function toggleSelectAll() {
+  const next = new Set(selectedIds.value)
+  if (allFilteredSelected.value) {
+    for (const s of filteredServices.value)
+      next.delete(s.id)
+  }
+  else {
+    for (const s of filteredServices.value)
+      next.add(s.id)
+  }
+  selectedIds.value = next
+}
+
+function toggleSelectService(id: string) {
+  const next = new Set(selectedIds.value)
+  if (next.has(id))
+    next.delete(id)
+  else
+    next.add(id)
+  selectedIds.value = next
+}
+
+async function applyBatchVisibility(visibility: ServiceVisibility) {
+  const targets = selectedServices.value
+  if (targets.length === 0)
+    return
+  await store.setServicesVisibilityBatch(targets, visibility)
+  selectedIds.value = new Set()
+}
+
 const watcherBadge = computed(() => {
   if (store.watcherStatus.value === 'running')
-    return { label: t.value.watcherRunning, cls: 'bg-md-success-container text-md-on-success-container', dot: 'bg-md-success' }
+    return { label: t.value.watcherRunning, cls: 'bg-md-success-container/70 text-md-on-success-container', dot: 'bg-md-success' }
   if (store.watcherStatus.value === 'paused')
-    return { label: t.value.watcherPaused, cls: 'bg-md-warning-container text-md-on-warning-container', dot: 'bg-md-warning' }
+    return { label: t.value.watcherPaused, cls: 'bg-md-warning-container/80 text-md-on-warning-container', dot: 'bg-md-warning' }
   return { label: t.value.watcherSleeping, cls: 'bg-md-surface-container text-md-on-surface-variant', dot: 'bg-md-outline' }
 })
+
+function statusTag(svc: DiscoveredService) {
+  if (svc.visibility === 'lan')
+    return { label: t.value.statusLanOpen, cls: 'bg-md-primary-container/70 text-md-on-primary-container', dot: 'bg-md-primary' }
+  if (svc.visibility === 'local')
+    return { label: t.value.statusLocalOnly, cls: 'bg-md-success-container/70 text-md-on-success-container', dot: 'bg-md-success' }
+  return { label: t.value.statusUnforwarded, cls: 'bg-md-surface-container text-md-on-surface-variant', dot: 'bg-md-outline' }
+}
 
 function handleCopyUrl(svc: DiscoveredService) {
   const url = store.serviceUrl(svc)
@@ -139,18 +300,10 @@ async function confirmEmergencyStop() {
   if (!store.settings.value.emergency_stop)
     await store.toggleEmergencyStop()
 }
-
-function visOptions(): { value: ServiceVisibility, label: string }[] {
-  return [
-    { value: 'stopped', label: t.value.visStopped },
-    { value: 'local', label: t.value.visLocal },
-    { value: 'lan', label: t.value.visLan },
-  ]
-}
 </script>
 
 <template>
-  <section class="p-5 flex flex-col gap-4 h-full overflow-hidden">
+  <section class="p-5 flex flex-col gap-3.5 h-full overflow-hidden">
     <div class="flex shrink-0 flex-wrap gap-3 items-start justify-between">
       <div>
         <div class="flex gap-2.5 items-center">
@@ -158,10 +311,10 @@ function visOptions(): { value: ServiceVisibility, label: string }[] {
             {{ t.servicesTitle }}
           </h1>
           <span
-            class="text-[11px] font-semibold px-2.5 py-0.5 rounded-full inline-flex gap-1.5 items-center"
+            class="text-[11px] font-medium px-2 py-0.5 border border-md-outline-variant/40 rounded-md inline-flex gap-1.5 cursor-default select-none items-center"
             :class="watcherBadge.cls"
           >
-            <span class="rounded-full h-1.5 w-1.5" :class="watcherBadge.dot" />
+            <span class="rounded-sm h-1.5 w-1.5" :class="watcherBadge.dot" />
             <span>{{ watcherBadge.label }}</span>
           </span>
         </div>
@@ -170,40 +323,56 @@ function visOptions(): { value: ServiceVisibility, label: string }[] {
         </p>
       </div>
 
-      <div class="flex flex-wrap gap-2 items-center">
-        <div class="px-3 py-1.5 rounded-xl bg-md-surface-low flex gap-2 items-center">
-          <span class="text-[11px] text-md-on-surface-variant">{{ t.kpiServices }}</span>
-          <span class="text-[13px] text-md-on-surface font-semibold tabular-nums">{{ store.services.value.length }}</span>
-        </div>
-        <div class="px-3 py-1.5 rounded-xl bg-md-primary-container/60 flex gap-2 items-center">
-          <span class="text-[11px] text-md-on-primary-container">{{ t.kpiLanExposed }}</span>
-          <span class="text-[13px] text-md-on-primary-container font-semibold tabular-nums">{{ lanExposedCount }}</span>
-        </div>
-        <div class="px-3 py-1.5 rounded-xl bg-md-success-container/60 flex gap-2 items-center">
-          <span class="text-[11px] text-md-on-success-container">{{ t.kpiAutoManaged }}</span>
-          <span class="text-[13px] text-md-on-success-container font-semibold tabular-nums">{{ autoManagedCount }}</span>
-        </div>
-        <div
-          v-if="conflictCount > 0"
-          class="px-3 py-1.5 rounded-xl bg-md-warning-container flex gap-2 items-center"
-        >
-          <span class="text-[11px] text-md-on-warning-container">{{ t.kpiConflicts }}</span>
-          <span class="text-[13px] text-md-on-warning-container font-semibold tabular-nums">{{ conflictCount }}</span>
+      <div class="flex flex-wrap gap-3 items-center">
+        <div class="px-2.5 py-1 border border-md-outline-variant/40 rounded-xl bg-md-surface-low/80 flex gap-3 cursor-default select-none items-center">
+          <div class="flex gap-1.5 items-center">
+            <span class="text-[11px] text-md-on-surface-variant">{{ t.kpiServices }}</span>
+            <span class="text-[12px] text-md-on-surface font-semibold tabular-nums">{{ store.services.value.length }}</span>
+          </div>
+          <span class="bg-md-outline-variant/50 h-3.5 w-px" />
+          <div class="flex gap-1.5 items-center">
+            <span class="text-[11px] text-md-on-surface-variant">{{ t.visLocal }}</span>
+            <span class="text-[12px] text-md-success font-semibold tabular-nums">{{ localOnlyCount }}</span>
+          </div>
+          <span class="bg-md-outline-variant/50 h-3.5 w-px" />
+          <div class="flex gap-1.5 items-center">
+            <span class="text-[11px] text-md-on-surface-variant">{{ t.kpiLanExposed }}</span>
+            <span class="text-[12px] text-md-primary font-semibold tabular-nums">{{ lanExposedCount }}</span>
+          </div>
+          <template v-if="conflictCount > 0">
+            <span class="bg-md-outline-variant/50 h-3.5 w-px" />
+            <div class="flex gap-1.5 items-center">
+              <span class="text-[11px] text-md-warning">{{ t.kpiConflicts }}</span>
+              <span class="text-[12px] text-md-warning font-semibold tabular-nums">{{ conflictCount }}</span>
+            </div>
+          </template>
         </div>
 
-        <button
-          type="button"
-          class="text-[12px] font-semibold px-3.5 rounded-full inline-flex gap-1.5 h-8 cursor-pointer transition-all items-center"
-          :class="store.settings.value.emergency_stop
-            ? 'bg-md-error text-md-on-primary shadow-sm'
-            : 'bg-md-error-container text-md-on-error-container hover:brightness-97'"
-          :title="t.emergencyStopHint"
-          :disabled="!store.adminStatus.value || store.isBusy('updateSettings')"
-          @click="handleEmergencyClick"
-        >
-          <span class="i-material-symbols-emergency-rounded text-[16px]" />
-          <span>{{ store.settings.value.emergency_stop ? t.emergencyStopActive : t.emergencyStop }}</span>
-        </button>
+        <div class="flex gap-2 items-center">
+          <button
+            type="button"
+            class="m3-btn-tonal h-8"
+            :disabled="!store.adminStatus.value"
+            @click="emit('openAddPolicy')"
+          >
+            <span class="i-material-symbols-auto-awesome-rounded text-[15px]" />
+            <span>{{ t.newPolicy }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="text-[12px] font-semibold px-3.5 rounded-full inline-flex gap-1.5 h-8 cursor-pointer shadow-xs transition-all items-center"
+            :class="store.settings.value.emergency_stop
+              ? 'bg-md-error text-md-on-primary shadow-sm'
+              : 'bg-md-error-container text-md-on-error-container border border-md-error/25 hover:brightness-97'"
+            :title="t.emergencyStopHint"
+            :disabled="!store.adminStatus.value || store.isBusy('updateSettings')"
+            @click="handleEmergencyClick"
+          >
+            <span class="i-material-symbols-emergency-rounded text-[15px]" />
+            <span>{{ store.settings.value.emergency_stop ? t.emergencyStopActive : t.emergencyStop }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -217,56 +386,156 @@ function visOptions(): { value: ServiceVisibility, label: string }[] {
       </div>
     </div>
 
-    <div class="flex shrink-0 flex-wrap gap-2 items-center justify-between">
-      <div class="flex flex-wrap gap-1.5 items-center">
-        <div class="mr-1 relative">
-          <span class="i-material-symbols-search-rounded text-[17px] text-md-on-surface-variant pointer-events-none left-3 top-1/2 absolute -translate-y-1/2" />
-          <input
-            v-model="searchQuery"
-            :placeholder="t.searchServicesPlaceholder"
-            class="text-[12px] text-md-on-surface pl-9 pr-8 outline-none border border-transparent rounded-full bg-md-surface-low h-9 w-64 transition-all placeholder:text-md-on-surface-variant/70 focus:border-md-primary focus:bg-md-surface-lowest"
-          >
+    <div class="flex shrink-0 flex-col gap-2">
+      <div class="flex flex-wrap gap-2 items-center justify-between">
+        <div class="flex flex-wrap gap-2 items-center">
+          <div class="relative">
+            <span class="i-material-symbols-search-rounded text-[17px] text-md-on-surface-variant pointer-events-none left-3 top-1/2 absolute -translate-y-1/2" />
+            <input
+              v-model="searchQuery"
+              :placeholder="t.searchServicesPlaceholder"
+              class="text-[12px] text-md-on-surface pl-9 pr-8 outline-none border border-transparent rounded-full bg-md-surface-low h-8 w-64 transition-all placeholder:text-md-on-surface-variant/70 focus:border-md-primary focus:bg-md-surface-lowest"
+            >
+            <button
+              v-if="searchQuery"
+              type="button"
+              class="text-md-on-surface-variant cursor-pointer right-2 top-1/2 absolute hover:text-md-on-surface -translate-y-1/2"
+              @click="searchQuery = ''"
+            >
+              <span class="i-material-symbols-close-rounded text-[15px]" />
+            </button>
+          </div>
+
+          <div class="p-0.5 border border-md-outline-variant/50 rounded-full bg-md-surface-low inline-flex flex-wrap gap-0.5 items-center">
+            <button
+              v-for="cat in categoryTabs"
+              :key="cat[0]"
+              type="button"
+              class="text-[11px] font-semibold px-2.5 rounded-full inline-flex gap-1.5 h-7 cursor-pointer transition-all items-center"
+              :class="categoryFilter === cat[0]
+                ? 'bg-md-primary text-md-on-primary shadow-xs'
+                : 'text-md-on-surface-variant hover:text-md-on-surface'"
+              @click="categoryFilter = cat[0]"
+            >
+              <span>{{ cat[1] }}</span>
+              <span class="text-[10px] opacity-80 tabular-nums">{{ cat[2] }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex gap-2 items-center">
           <button
-            v-if="searchQuery"
+            v-if="filteredUnforwardedServices.length > 0"
             type="button"
-            class="text-md-on-surface-variant cursor-pointer right-2 top-1/2 absolute hover:text-md-on-surface -translate-y-1/2"
-            @click="searchQuery = ''"
+            class="text-[11px] font-medium px-2.5 border border-md-outline-variant/70 rounded-full inline-flex gap-1 h-8 cursor-pointer transition-colors items-center hover:bg-md-on-surface/5"
+            @click="selectUnforwarded"
           >
-            <span class="i-material-symbols-close-rounded text-[15px]" />
+            <span>{{ t.selectUnforwarded }}</span>
+            <span class="text-[10px] opacity-75 tabular-nums">({{ filteredUnforwardedServices.length }})</span>
+          </button>
+
+          <button
+            v-if="filteredServices.length > 0"
+            type="button"
+            class="text-[11px] font-medium px-2.5 border border-md-outline-variant/70 rounded-full inline-flex gap-1.5 h-8 cursor-pointer transition-colors items-center hover:bg-md-on-surface/5"
+            @click="toggleSelectAll"
+          >
+            <input
+              type="checkbox"
+              :checked="allFilteredSelected"
+              class="accent-md-primary rounded h-3.5 w-3.5 pointer-events-none"
+              tabindex="-1"
+            >
+            <span>{{ t.selectAll }}</span>
+          </button>
+
+          <div class="p-0.5 border border-md-outline-variant/50 rounded-full bg-md-surface-low inline-flex">
+            <button
+              type="button"
+              class="text-[11px] font-medium px-2.5 rounded-full inline-flex gap-1 h-7 cursor-pointer transition-all items-center"
+              :class="viewMode === 'card' ? 'bg-md-surface-lowest text-md-on-surface shadow-xs' : 'text-md-on-surface-variant hover:text-md-on-surface'"
+              @click="setViewMode('card')"
+            >
+              <span class="i-material-symbols-grid-view-rounded text-[15px]" />
+              <span>{{ t.viewCard }}</span>
+            </button>
+            <button
+              type="button"
+              class="text-[11px] font-medium px-2.5 rounded-full inline-flex gap-1 h-7 cursor-pointer transition-all items-center"
+              :class="viewMode === 'list' ? 'bg-md-surface-lowest text-md-on-surface shadow-xs' : 'text-md-on-surface-variant hover:text-md-on-surface'"
+              @click="setViewMode('list')"
+            >
+              <span class="i-material-symbols-view-list-rounded text-[15px]" />
+              <span>{{ t.viewList }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap gap-1.5 items-center justify-between">
+        <div class="flex flex-wrap gap-1.5 items-center">
+          <button
+            v-for="tab in ([
+              ['all', t.filterAll, store.services.value.length],
+              ['unforwarded', t.filterUnforwarded, unforwardedCount],
+              ['local', t.filterLocal, localOnlyCount],
+              ['lan', t.filterLan, lanExposedCount],
+              ['pinned', t.filterPinned, store.services.value.filter(s => s.pinned).length],
+              ['conflict', t.filterConflict, conflictCount],
+            ] as [StatusFilter, string, number][])"
+            :key="tab[0]"
+            type="button"
+            class="text-[11px] font-medium px-2.5 rounded-full inline-flex gap-1 h-7 cursor-pointer transition-colors items-center"
+            :class="statusFilter === tab[0]
+              ? 'bg-md-secondary-container text-md-on-secondary-container'
+              : 'border border-md-outline-variant/70 text-md-on-surface-variant hover:bg-md-on-surface/5'"
+            @click="statusFilter = tab[0]"
+          >
+            <span>{{ tab[1] }}</span>
+            <span v-if="tab[2] > 0" class="text-[10px] opacity-75 tabular-nums">({{ tab[2] }})</span>
           </button>
         </div>
 
-        <button
-          v-for="tab in ([
-            ['all', t.filterAll],
-            ['lan', t.filterLan],
-            ['local', t.filterLocal],
-            ['auto', t.filterAuto],
-            ['manual', t.filterManual],
-            ['pinned', t.filterPinned],
-            ['conflict', t.filterConflict],
-          ] as [ServiceFilter, string][])"
-          :key="tab[0]"
-          type="button"
-          class="text-[12px] font-medium px-3 rounded-full h-8 cursor-pointer transition-colors"
-          :class="filterMode === tab[0]
-            ? 'bg-md-secondary-container text-md-on-secondary-container'
-            : 'border border-md-outline-variant text-md-on-surface-variant hover:bg-md-on-surface/5'"
-          @click="filterMode = tab[0]"
+        <div
+          v-if="selectedIds.size > 0"
+          class="px-3 py-1 border border-md-primary/30 rounded-full bg-md-primary-container/60 flex flex-wrap gap-1.5 items-center"
         >
-          {{ tab[1] }}
-        </button>
+          <span class="text-[11px] text-md-on-primary-container font-semibold mr-1">
+            {{ formatMsg(t.selectedCount, { n: selectedIds.size }) }}
+          </span>
+          <button
+            type="button"
+            class="m3-btn-tonal text-[11px] px-2.5 h-6"
+            :disabled="!store.adminStatus.value || store.isBusy('batchVis') || batchLocalCount === 0"
+            @click="applyBatchVisibility('local')"
+          >
+            {{ t.batchToLocal }} ({{ batchLocalCount }})
+          </button>
+          <button
+            type="button"
+            class="m3-btn-filled text-[11px] px-2.5 h-6"
+            :disabled="!store.adminStatus.value || store.isBusy('batchVis') || batchLanCount === 0"
+            @click="applyBatchVisibility('lan')"
+          >
+            {{ t.batchToLan }} ({{ batchLanCount }})
+          </button>
+          <button
+            type="button"
+            class="m3-btn-outlined text-[11px] px-2.5 h-6"
+            :disabled="!store.adminStatus.value || store.isBusy('batchVis') || batchStopCount === 0"
+            @click="applyBatchVisibility('stopped')"
+          >
+            {{ t.batchStop }} ({{ batchStopCount }})
+          </button>
+          <button
+            type="button"
+            class="m3-btn-text text-[11px] px-2 h-6"
+            @click="selectedIds = new Set()"
+          >
+            {{ t.clearSelection }}
+          </button>
+        </div>
       </div>
-
-      <button
-        type="button"
-        class="m3-btn-tonal h-8"
-        :disabled="!store.adminStatus.value"
-        @click="emit('openAddPolicy')"
-      >
-        <span class="i-material-symbols-auto-awesome-rounded text-[16px]" />
-        <span>{{ t.newPolicy }}</span>
-      </button>
     </div>
 
     <div
@@ -315,10 +584,232 @@ function visOptions(): { value: ServiceVisibility, label: string }[] {
       <button
         type="button"
         class="m3-btn-text text-md-primary mt-2"
-        @click="searchQuery = ''; filterMode = 'all'"
+        @click="searchQuery = ''; categoryFilter = 'all'; statusFilter = 'all'"
       >
         {{ t.clearFilters }}
       </button>
+    </div>
+
+    <div v-else-if="viewMode === 'list'" class="m3-card flex flex-1 flex-col min-h-0 overflow-hidden">
+      <div class="flex-1 overflow-y-auto">
+        <table class="text-[12px] text-left w-full border-collapse">
+          <thead class="bg-md-surface-low/95 top-0 sticky z-10 backdrop-blur-sm">
+            <tr class="text-[11px] text-md-on-surface-variant tracking-wide font-semibold border-b border-md-outline-variant/60 uppercase">
+              <th class="px-4 py-2.5 w-10">
+                <input
+                  type="checkbox"
+                  :checked="allFilteredSelected"
+                  class="accent-md-primary rounded h-4 w-4 cursor-pointer"
+                  @change="toggleSelectAll"
+                >
+              </th>
+              <th class="px-3 py-2.5">
+                {{ t.colService }}
+              </th>
+              <th class="px-3 py-2.5">
+                {{ t.colPort }}
+              </th>
+              <th class="px-3 py-2.5">
+                {{ t.colCurrentStatus }}
+              </th>
+              <th class="px-4 py-2.5 text-right">
+                {{ t.colQuickActions }}
+              </th>
+            </tr>
+          </thead>
+
+          <tbody>
+            <tr
+              v-for="svc in filteredServices"
+              :key="svc.id"
+              class="border-b border-md-outline-variant/35 cursor-pointer transition-colors"
+              :class="selectedIds.has(svc.id) ? 'bg-md-primary-container/25' : 'hover:bg-md-surface-low/60'"
+              @click="toggleSelectService(svc.id)"
+            >
+              <td class="px-4 py-2.5" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="selectedIds.has(svc.id)"
+                  class="accent-md-primary rounded h-4 w-4 cursor-pointer"
+                  @change="toggleSelectService(svc.id)"
+                >
+              </td>
+
+              <td class="px-3 py-2.5">
+                <div class="flex flex-col gap-0.5">
+                  <div class="flex gap-1.5 items-center">
+                    <span class="text-[13px] text-md-on-surface font-semibold">{{ svc.service_name }}</span>
+                    <span
+                      v-if="svc.framework"
+                      class="text-[10px] text-md-on-tertiary-container font-medium px-1.5 py-0.2 rounded-md bg-md-tertiary-container/70 cursor-default select-none uppercase"
+                    >
+                      {{ svc.framework }}
+                    </span>
+                    <span
+                      v-else-if="svc.category !== 'other'"
+                      class="text-[10px] text-md-on-secondary-container font-medium px-1.5 py-0.2 rounded-md bg-md-secondary-container/60 cursor-default select-none"
+                    >
+                      {{ categoryBadgeLabel(svc.category) }}
+                    </span>
+                    <span
+                      v-if="svc.docker_project"
+                      class="text-[10px] text-md-on-tertiary-container font-medium px-1.5 py-0.2 rounded-md bg-md-tertiary-container/70 cursor-default select-none"
+                    >
+                      {{ svc.docker_project }}
+                    </span>
+                  </div>
+                  <span class="text-[10px] text-md-on-surface-variant cursor-default select-none">
+                    {{ svc.distro }}{{ svc.process_name ? ` · ${svc.process_name}` : '' }}
+                  </span>
+                </div>
+              </td>
+
+              <td class="px-3 py-2.5">
+                <div class="flex flex-wrap gap-1.5 cursor-default select-none items-center">
+                  <span class="text-[12px] text-md-on-surface font-mono font-semibold px-2 py-0.5 border border-md-outline-variant/50 rounded-md bg-md-surface-low">
+                    :{{ svc.listen_port ?? svc.connect_port }}
+                  </span>
+                  <span class="text-[10px] text-md-on-surface-variant font-mono px-1.5 py-0.5 rounded-md bg-md-surface-container">
+                    {{ svc.wsl_bind === 'loopback' ? t.bindLoopback : t.bindAny }}
+                  </span>
+                  <span
+                    v-if="svc.avoided_from !== null"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container/80"
+                  >
+                    {{ formatMsg(t.avoidedFrom, { from: svc.avoided_from, to: svc.listen_port ?? svc.connect_port }) }}
+                  </span>
+                </div>
+              </td>
+
+              <td class="px-3 py-2.5">
+                <div class="flex flex-wrap gap-1.5 cursor-default select-none items-center">
+                  <span
+                    class="text-[10px] font-medium px-2 py-0.5 border border-md-outline-variant/30 rounded-md inline-flex gap-1.5 items-center"
+                    :class="statusTag(svc).cls"
+                  >
+                    <span class="rounded-sm h-1.5 w-1.5" :class="statusTag(svc).dot" />
+                    <span>{{ statusTag(svc).label }}</span>
+                  </span>
+                  <span
+                    v-if="svc.source === 'auto' && svc.visibility !== 'stopped'"
+                    class="text-[10px] text-md-on-secondary-container font-medium px-1.5 py-0.5 rounded-md bg-md-secondary-container/70"
+                  >
+                    Auto
+                  </span>
+                  <span
+                    v-if="svc.pending_remove_in_secs !== null"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container"
+                  >
+                    {{ formatMsg(t.graceCountdown, { s: svc.pending_remove_in_secs }) }}
+                  </span>
+                  <span
+                    v-if="svc.win_state === 'port_conflict'"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container"
+                  >
+                    PID {{ svc.conflict_pid }}
+                  </span>
+                </div>
+              </td>
+
+              <td class="px-4 py-2.5 text-right" @click.stop>
+                <div class="inline-flex gap-1.5 items-center justify-end">
+                  <template v-if="svc.visibility === 'stopped'">
+                    <button
+                      type="button"
+                      class="m3-btn-tonal text-[11px] px-2.5 h-7"
+                      :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                      @click="store.setServiceVisibility(svc, 'local')"
+                    >
+                      {{ t.quickForwardLocal }}
+                    </button>
+                    <button
+                      type="button"
+                      class="m3-btn-filled text-[11px] px-2.5 h-7"
+                      :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                      @click="store.setServiceVisibility(svc, 'lan')"
+                    >
+                      {{ t.quickForwardLan }}
+                    </button>
+                  </template>
+                  <template v-else-if="svc.visibility === 'local'">
+                    <button
+                      type="button"
+                      class="m3-btn-filled text-[11px] px-2.5 h-7"
+                      :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                      @click="store.setServiceVisibility(svc, 'lan')"
+                    >
+                      {{ t.quickForwardLan }}
+                    </button>
+                    <button
+                      type="button"
+                      class="m3-btn-outlined text-[11px] px-2.5 h-7"
+                      :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                      @click="store.setServiceVisibility(svc, 'stopped')"
+                    >
+                      {{ t.stopForward }}
+                    </button>
+                  </template>
+                  <template v-else>
+                    <button
+                      type="button"
+                      class="m3-btn-tonal text-[11px] px-2.5 h-7"
+                      :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                      @click="store.setServiceVisibility(svc, 'local')"
+                    >
+                      {{ t.switchToLocal }}
+                    </button>
+                    <button
+                      type="button"
+                      class="m3-btn-outlined text-[11px] px-2.5 h-7"
+                      :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                      @click="store.setServiceVisibility(svc, 'stopped')"
+                    >
+                      {{ t.stopForward }}
+                    </button>
+                  </template>
+
+                  <button
+                    type="button"
+                    class="m3-icon-btn h-7 w-7"
+                    :title="copiedKey === svc.id ? t.copied : t.copyUrl"
+                    :disabled="svc.visibility === 'stopped'"
+                    @click="handleCopyUrl(svc)"
+                  >
+                    <span
+                      class="text-[15px]"
+                      :class="copiedKey === svc.id ? 'i-material-symbols-check-rounded text-md-success' : 'i-material-symbols-content-copy-rounded'"
+                    />
+                  </button>
+
+                  <button
+                    type="button"
+                    class="m3-icon-btn h-7 w-7"
+                    :title="t.openInBrowser"
+                    :disabled="svc.visibility === 'stopped' || !svc.wsl_live"
+                    @click="store.openServiceUrl(svc)"
+                  >
+                    <span class="i-material-symbols-open-in-new-rounded text-[15px]" />
+                  </button>
+
+                  <button
+                    type="button"
+                    class="m3-icon-btn h-7 w-7"
+                    :class="svc.pinned ? 'text-md-primary bg-md-primary-container/60' : ''"
+                    :title="svc.pinned ? t.unpinService : t.pinService"
+                    :disabled="store.isBusy(`pin:${svc.id}`)"
+                    @click="store.togglePin(svc)"
+                  >
+                    <span
+                      class="text-[16px]"
+                      :class="svc.pinned ? 'i-material-symbols-keep-rounded' : 'i-material-symbols-keep-outline-rounded'"
+                    />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <div v-else class="pr-1 flex flex-1 flex-col gap-5 overflow-y-auto">
@@ -335,159 +826,213 @@ function visOptions(): { value: ServiceVisibility, label: string }[] {
           <h2 class="text-[12px] text-md-on-surface-variant tracking-wide font-semibold m-0 uppercase">
             {{ group.label }}
           </h2>
-          <span class="text-[11px] text-md-on-surface-variant px-2 py-0.5 rounded-full bg-md-surface-container tabular-nums">
+          <span class="text-[11px] text-md-on-surface-variant px-2 py-0.5 rounded-md bg-md-surface-container tabular-nums">
             {{ group.items.length }}
           </span>
         </div>
 
-        <div class="gap-3 grid grid-cols-[repeat(auto-fill,minmax(310px,1fr))]">
+        <div class="gap-3 grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))]">
           <div
             v-for="svc in group.items"
             :key="svc.id"
-            class="p-4 m3-card flex flex-col gap-3 transition-colors justify-between hover:border-md-primary/40"
-            :class="!svc.wsl_live ? 'opacity-70' : ''"
+            class="p-4 m3-card flex flex-col gap-3 transition-colors justify-between"
+            :class="[
+              !svc.wsl_live ? 'opacity-70' : '',
+              selectedIds.has(svc.id) ? 'border-md-primary bg-md-primary-container/15' : 'hover:border-md-primary/40',
+            ]"
           >
-            <div class="flex gap-2 items-start justify-between">
-              <div class="flex-1 min-w-0">
-                <div v-if="editingAliasId && svc.pinned_id === editingAliasId" class="flex gap-1.5 items-center">
+            <div class="flex flex-col gap-2.5">
+              <div class="flex gap-2 items-start justify-between">
+                <div class="flex flex-1 gap-2.5 min-w-0 items-start">
                   <input
-                    v-model="aliasDraft"
-                    class="m3-input flex-1 h-7 min-w-0"
-                    @keyup.enter="commitAlias(svc)"
-                    @keyup.esc="editingAliasId = null"
+                    type="checkbox"
+                    :checked="selectedIds.has(svc.id)"
+                    class="mt-0.5 accent-md-primary rounded shrink-0 h-4 w-4 cursor-pointer"
+                    @change="toggleSelectService(svc.id)"
                   >
-                  <button type="button" class="m3-btn-tonal text-[11px] px-2.5 h-7" @click="commitAlias(svc)">
-                    {{ t.saveAlias }}
-                  </button>
+
+                  <div class="flex-1 min-w-0">
+                    <div v-if="editingAliasId && svc.pinned_id === editingAliasId" class="flex gap-1.5 items-center">
+                      <input
+                        v-model="aliasDraft"
+                        class="m3-input flex-1 h-7 min-w-0"
+                        @keyup.enter="commitAlias(svc)"
+                        @keyup.esc="editingAliasId = null"
+                      >
+                      <button type="button" class="m3-btn-tonal text-[11px] px-2.5 h-7" @click="commitAlias(svc)">
+                        {{ t.saveAlias }}
+                      </button>
+                    </div>
+
+                    <div v-else class="flex gap-1.5 items-center">
+                      <span class="text-[14px] text-md-on-surface font-semibold truncate">
+                        {{ svc.service_name }}
+                      </span>
+                      <button
+                        v-if="svc.pinned && svc.pinned_id"
+                        type="button"
+                        class="m3-icon-btn h-6 w-6"
+                        :title="t.editAlias"
+                        @click="startEditAlias(svc)"
+                      >
+                        <span class="i-material-symbols-edit-rounded text-[13px]" />
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
-                <div v-else class="flex gap-1.5 items-center">
+                <button
+                  type="button"
+                  class="m3-icon-btn shrink-0 h-7 w-7"
+                  :class="svc.pinned ? 'text-md-primary bg-md-primary-container/60' : ''"
+                  :title="svc.pinned ? t.unpinService : t.pinService"
+                  :disabled="store.isBusy(`pin:${svc.id}`)"
+                  @click="store.togglePin(svc)"
+                >
                   <span
-                    class="rounded-full shrink-0 h-2 w-2"
-                    :class="!svc.wsl_live
-                      ? 'bg-md-outline'
-                      : svc.win_state === 'port_conflict' || svc.in_excluded_range
-                        ? 'bg-md-warning'
-                        : svc.visibility === 'lan'
-                          ? 'bg-md-primary'
-                          : svc.visibility === 'local'
-                            ? 'bg-md-success'
-                            : 'bg-md-outline-variant'"
+                    class="text-[16px]"
+                    :class="svc.pinned ? 'i-material-symbols-keep-rounded' : 'i-material-symbols-keep-outline-rounded'"
                   />
-                  <span class="text-[14px] text-md-on-surface font-semibold truncate">
-                    {{ svc.service_name }}
-                  </span>
-                  <button
-                    v-if="svc.pinned && svc.pinned_id"
-                    type="button"
-                    class="m3-icon-btn h-6 w-6"
-                    :title="t.editAlias"
-                    @click="startEditAlias(svc)"
-                  >
-                    <span class="i-material-symbols-edit-rounded text-[13px]" />
-                  </button>
-                </div>
-
-                <div class="mt-1.5 flex flex-wrap gap-1.5 items-center">
-                  <span class="text-[12px] text-md-on-primary-container font-mono font-semibold px-2 py-0.5 rounded-md bg-md-primary-container">
-                    :{{ svc.listen_port ?? svc.connect_port }}
-                  </span>
-
-                  <span
-                    v-if="svc.avoided_from !== null"
-                    class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container"
-                  >
-                    {{ formatMsg(t.avoidedFrom, { from: svc.avoided_from, to: svc.listen_port ?? svc.connect_port }) }}
-                  </span>
-
-                  <span
-                    class="text-[10px] font-mono px-2 py-0.5 rounded-full"
-                    :class="svc.wsl_bind === 'loopback'
-                      ? 'bg-md-tertiary-container text-md-on-tertiary-container'
-                      : 'bg-md-surface-container text-md-on-surface-variant'"
-                  >
-                    {{ svc.wsl_bind === 'loopback' ? t.bindLoopback : t.bindAny }}
-                  </span>
-
-                  <span
-                    v-if="svc.source === 'auto' && svc.visibility !== 'stopped'"
-                    class="text-[10px] text-md-on-secondary-container font-semibold px-2 py-0.5 rounded-full bg-md-secondary-container"
-                  >
-                    Auto{{ svc.policy_name ? ` · ${svc.policy_name}` : '' }}
-                  </span>
-
-                  <span
-                    v-if="svc.pending_remove_in_secs !== null"
-                    class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container"
-                  >
-                    {{ formatMsg(t.graceCountdown, { s: svc.pending_remove_in_secs }) }}
-                  </span>
-
-                  <span
-                    v-if="!svc.wsl_live && svc.pinned"
-                    class="text-[10px] text-md-on-surface-variant px-2 py-0.5 rounded-full bg-md-surface-container"
-                  >
-                    {{ t.offlinePinned }}
-                  </span>
-                </div>
+                </button>
               </div>
 
-              <button
-                type="button"
-                class="m3-icon-btn shrink-0 h-8 w-8"
-                :class="svc.pinned ? 'text-md-primary bg-md-primary-container/60' : ''"
-                :title="svc.pinned ? t.unpinService : t.pinService"
-                :disabled="store.isBusy(`pin:${svc.id}`)"
-                @click="store.togglePin(svc)"
-              >
+              <div class="flex flex-wrap gap-1.5 cursor-default select-none items-center">
                 <span
-                  class="text-[17px]"
-                  :class="svc.pinned ? 'i-material-symbols-keep-rounded' : 'i-material-symbols-keep-outline-rounded'"
-                />
-              </button>
-            </div>
-
-            <div
-              v-if="svc.win_state === 'port_conflict' || svc.in_excluded_range || (svc.wsl_bind === 'loopback' && svc.wsl_live && !svc.localhost_forwarded)"
-              class="text-[11px] text-md-on-warning-container px-2.5 py-1.5 rounded-xl bg-md-warning-container flex gap-1.5 items-center"
-            >
-              <span class="i-material-symbols-warning-rounded text-[14px] shrink-0" />
-              <span v-if="svc.conflict_pid !== null">{{ formatMsg(t.conflictPidLabel, { pid: svc.conflict_pid }) }}</span>
-              <span v-else-if="svc.in_excluded_range">{{ t.excludedRangeLabel }}</span>
-              <span v-else>{{ t.localhostDisabledHint }}</span>
-            </div>
-
-            <div class="pt-1 flex flex-wrap gap-2 items-center justify-between">
-              <div class="p-0.5 rounded-full bg-md-surface-low inline-flex">
-                <button
-                  v-for="opt in visOptions()"
-                  :key="opt.value"
-                  type="button"
-                  class="text-[11px] font-semibold px-2.5 py-1 rounded-full cursor-pointer transition-all disabled:opacity-40"
-                  :class="svc.visibility === opt.value
-                    ? opt.value === 'lan'
-                      ? 'bg-md-primary text-md-on-primary shadow-xs'
-                      : opt.value === 'local'
-                        ? 'bg-md-secondary-container text-md-on-secondary-container shadow-xs'
-                        : 'bg-md-surface-lowest text-md-on-surface shadow-xs'
-                    : 'text-md-on-surface-variant hover:text-md-on-surface'"
-                  :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
-                  @click="store.setServiceVisibility(svc, opt.value)"
+                  class="text-[10px] font-medium px-2 py-0.5 border border-md-outline-variant/30 rounded-md inline-flex gap-1.5 items-center"
+                  :class="statusTag(svc).cls"
                 >
-                  {{ opt.label }}
-                </button>
+                  <span class="rounded-sm h-1.5 w-1.5" :class="statusTag(svc).dot" />
+                  <span>{{ statusTag(svc).label }}</span>
+                </span>
+
+                <span class="text-[11px] text-md-on-surface font-mono font-semibold px-2 py-0.5 border border-md-outline-variant/50 rounded-md bg-md-surface-low">
+                  :{{ svc.listen_port ?? svc.connect_port }}
+                </span>
+
+                <span
+                  class="text-[10px] font-mono px-1.5 py-0.5 rounded-md"
+                  :class="svc.wsl_bind === 'loopback'
+                    ? 'bg-md-tertiary-container/70 text-md-on-tertiary-container'
+                    : 'bg-md-surface-container text-md-on-surface-variant'"
+                >
+                  {{ svc.wsl_bind === 'loopback' ? t.bindLoopback : t.bindAny }}
+                </span>
+
+                <span
+                  v-if="svc.framework || svc.category !== 'other'"
+                  class="text-[10px] text-md-on-tertiary-container font-medium px-1.5 py-0.5 rounded-md bg-md-tertiary-container/70"
+                >
+                  {{ svc.framework ? svc.framework.toUpperCase() : categoryBadgeLabel(svc.category) }}
+                </span>
+
+                <span
+                  v-if="svc.source === 'auto' && svc.visibility !== 'stopped'"
+                  class="text-[10px] text-md-on-secondary-container font-medium px-1.5 py-0.5 rounded-md bg-md-secondary-container/70"
+                >
+                  Auto{{ svc.policy_name ? ` · ${svc.policy_name}` : '' }}
+                </span>
+
+                <span
+                  v-if="svc.avoided_from !== null"
+                  class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container/80"
+                >
+                  {{ formatMsg(t.avoidedFrom, { from: svc.avoided_from, to: svc.listen_port ?? svc.connect_port }) }}
+                </span>
+
+                <span
+                  v-if="svc.pending_remove_in_secs !== null"
+                  class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container"
+                >
+                  {{ formatMsg(t.graceCountdown, { s: svc.pending_remove_in_secs }) }}
+                </span>
+
+                <span
+                  v-if="!svc.wsl_live && svc.pinned"
+                  class="text-[10px] text-md-on-surface-variant px-1.5 py-0.5 rounded-md bg-md-surface-container"
+                >
+                  {{ t.offlinePinned }}
+                </span>
+              </div>
+
+              <div
+                v-if="svc.win_state === 'port_conflict' || svc.in_excluded_range || (svc.wsl_bind === 'loopback' && svc.wsl_live && !svc.localhost_forwarded)"
+                class="text-[11px] text-md-on-warning-container px-2.5 py-1.5 rounded-lg bg-md-warning-container/80 flex gap-1.5 cursor-default select-none items-center"
+              >
+                <span class="i-material-symbols-warning-rounded text-[14px] shrink-0" />
+                <span v-if="svc.conflict_pid !== null">{{ formatMsg(t.conflictPidLabel, { pid: svc.conflict_pid }) }}</span>
+                <span v-else-if="svc.in_excluded_range">{{ t.excludedRangeLabel }}</span>
+                <span v-else>{{ t.localhostDisabledHint }}</span>
+              </div>
+            </div>
+
+            <div class="pt-2.5 border-t border-md-outline-variant/40 flex flex-wrap gap-1.5 items-center justify-between">
+              <div class="flex flex-wrap gap-1.5 items-center">
+                <template v-if="svc.visibility === 'stopped'">
+                  <button
+                    type="button"
+                    class="m3-btn-tonal text-[11px] px-3 h-7"
+                    :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                    @click="store.setServiceVisibility(svc, 'local')"
+                  >
+                    {{ t.quickForwardLocal }}
+                  </button>
+                  <button
+                    type="button"
+                    class="m3-btn-filled text-[11px] px-3 h-7"
+                    :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                    @click="store.setServiceVisibility(svc, 'lan')"
+                  >
+                    {{ t.quickForwardLan }}
+                  </button>
+                </template>
+                <template v-else-if="svc.visibility === 'local'">
+                  <button
+                    type="button"
+                    class="m3-btn-filled text-[11px] px-3 h-7"
+                    :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                    @click="store.setServiceVisibility(svc, 'lan')"
+                  >
+                    {{ t.quickForwardLan }}
+                  </button>
+                  <button
+                    type="button"
+                    class="m3-btn-outlined text-[11px] px-3 h-7"
+                    :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                    @click="store.setServiceVisibility(svc, 'stopped')"
+                  >
+                    {{ t.stopForward }}
+                  </button>
+                </template>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="m3-btn-tonal text-[11px] px-3 h-7"
+                    :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                    @click="store.setServiceVisibility(svc, 'local')"
+                  >
+                    {{ t.switchToLocal }}
+                  </button>
+                  <button
+                    type="button"
+                    class="m3-btn-outlined text-[11px] px-3 h-7"
+                    :disabled="!store.adminStatus.value || store.isBusy(`vis:${svc.id}`)"
+                    @click="store.setServiceVisibility(svc, 'stopped')"
+                  >
+                    {{ t.stopForward }}
+                  </button>
+                </template>
               </div>
 
               <div class="flex gap-1 items-center">
                 <button
                   v-if="svc.source === 'auto' && svc.listen_port !== null && svc.transport === 'netsh'"
                   type="button"
-                  class="m3-btn-text text-[11px] px-2 h-7"
+                  class="m3-icon-btn h-7 w-7"
+                  :title="t.promoteToManual"
                   :disabled="!store.adminStatus.value"
                   @click="store.promoteAutoToManual(svc.listen_addr, svc.listen_port)"
                 >
-                  <span class="i-material-symbols-lock-rounded text-[13px]" />
-                  <span>{{ t.promoteToManual }}</span>
+                  <span class="i-material-symbols-lock-rounded text-[15px]" />
                 </button>
 
                 <button

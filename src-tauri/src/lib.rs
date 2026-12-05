@@ -21,7 +21,7 @@ use crate::firewall::{close_firewall_ports, open_firewall_ports};
 use crate::netsh::{BatchSummary, SyncRuleTarget, SyncSummary};
 use crate::policy::{AppSettings, AutoForwardPolicy, PinnedService, ServiceVisibility};
 use crate::port_spec::{expand_port_pairs, parse_port_spec, MAX_BATCH_PORTS};
-use crate::reconciler::{AppState, HubSnapshot};
+use crate::reconciler::{AppState, HubSnapshot, ServiceVisibilityItem};
 use crate::wsl_watcher::{get_default_wsl_ip, spawn_wsl_watcher};
 
 #[cfg(target_os = "windows")]
@@ -359,6 +359,18 @@ async fn set_service_visibility(
 ) -> Result<(), String> {
     state
         .set_service_visibility(&app, distro, connect_port, visibility, alias, service_name)
+        .await
+}
+
+#[tauri::command]
+async fn set_services_visibility_batch(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    items: Vec<ServiceVisibilityItem>,
+    visibility: ServiceVisibility,
+) -> Result<usize, String> {
+    state
+        .set_services_visibility_batch(&app, items, visibility)
         .await
 }
 
@@ -782,6 +794,7 @@ pub fn run() {
             forward_port,
             sync_rules_wsl_ip,
             set_service_visibility,
+            set_services_visibility_batch,
             toggle_pin_service,
             update_pinned_alias,
             promote_auto_to_manual,

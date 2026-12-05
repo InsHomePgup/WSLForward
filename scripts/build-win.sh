@@ -4,6 +4,24 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+PROFILE="debug"
+RUN_AFTER=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --release)
+      PROFILE="release"
+      ;;
+    --run)
+      RUN_AFTER=true
+      ;;
+    *)
+      echo "Unknown option: $arg (supported: --release, --run)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 echo "==> [1/4] Building frontend (pnpm build)..."
 pnpm build
 
@@ -28,15 +46,20 @@ if [ "$RC" -ge 8 ]; then
   exit "$RC"
 fi
 
-echo "==> [3/4] Compiling Windows release binary via cargo.exe..."
+echo "==> [3/4] Compiling Windows ${PROFILE} binary via cargo.exe..."
 CARGO_WIN="$(command -v cargo.exe || echo "/mnt/c/Users/${WIN_LOCALAPPDATA#*\\Users\\}/../.cargo/bin/cargo.exe")"
 if [ ! -x "$CARGO_WIN" ] && [ -x "/mnt/c/Users/$(whoami)/.cargo/bin/cargo.exe" ]; then
   CARGO_WIN="/mnt/c/Users/$(whoami)/.cargo/bin/cargo.exe"
 fi
-"$CARGO_WIN" build --release --features tauri/custom-protocol --manifest-path "${DEST_WIN}\\src-tauri\\Cargo.toml" </dev/null
+
+CARGO_ARGS=(build --features tauri/custom-protocol --manifest-path "${DEST_WIN}\\src-tauri\\Cargo.toml")
+if [ "$PROFILE" = "release" ]; then
+  CARGO_ARGS=(build --release --features tauri/custom-protocol --manifest-path "${DEST_WIN}\\src-tauri\\Cargo.toml")
+fi
+"$CARGO_WIN" "${CARGO_ARGS[@]}" </dev/null
 
 echo "==> [4/4] Staging WSLForward.exe..."
-EXE_SRC="${DEST_WSL}/src-tauri/target/release/wslforward.exe"
+EXE_SRC="${DEST_WSL}/src-tauri/target/${PROFILE}/wslforward.exe"
 EXE_DST="${DEST_WSL}/WSLForward.exe"
 OUT_WIN="${DEST_WIN}\\WSLForward.exe"
 
@@ -50,13 +73,13 @@ else
 fi
 
 echo ""
-echo "Build complete:"
+echo "Build complete (${PROFILE}):"
 echo "  Windows path : ${OUT_WIN}"
 echo "  WSL path     : ${EXE_DST}"
 echo ""
 echo "Run as Administrator from PowerShell or WSL:"
 echo "  powershell.exe -Command \"Start-Process '${OUT_WIN}' -Verb RunAs\""
 
-if [ "${1:-}" = "--run" ]; then
+if [ "$RUN_AFTER" = true ]; then
   powershell.exe -NoProfile -Command "Start-Process '${OUT_WIN}' -Verb RunAs" </dev/null
 fi

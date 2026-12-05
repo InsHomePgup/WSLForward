@@ -228,14 +228,37 @@ async function confirmDelete() {
           />
         </div>
 
-        <div class="flex items-center justify-between">
-          <span class="text-[12px] text-md-on-surface">{{ t.minimizeToTrayLabel }}</span>
-          <M3Switch
-            :model-value="store.settings.value.minimize_to_tray"
-            :disabled="store.isBusy('updateSettings')"
-            :aria-label="t.minimizeToTrayLabel"
-            @toggle="store.updateSettings({ ...store.settings.value, minimize_to_tray: !store.settings.value.minimize_to_tray })"
-          />
+        <div class="flex flex-col gap-1.5">
+          <div class="flex gap-2 items-center justify-between">
+            <span class="text-[12px] text-md-on-surface">{{ t.closeBehaviorLabel }}</span>
+            <div class="bg-md-surface-container-highest p-0.5 border border-md-outline-variant/60 rounded-lg flex">
+              <button
+                type="button"
+                class="text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors"
+                :class="store.settings.value.close_behavior === 'direct_exit'
+                  ? 'bg-md-primary text-md-on-primary shadow-sm'
+                  : 'text-md-on-surface-variant hover:text-md-on-surface'"
+                :disabled="store.isBusy('updateSettings')"
+                @click="store.updateSettings({ ...store.settings.value, close_behavior: 'direct_exit', minimize_to_tray: false })"
+              >
+                {{ t.closeDirectExit }}
+              </button>
+              <button
+                type="button"
+                class="text-[11px] font-medium px-2.5 py-1 rounded-md transition-colors"
+                :class="store.settings.value.close_behavior === 'minimize_to_tray'
+                  ? 'bg-md-primary text-md-on-primary shadow-sm'
+                  : 'text-md-on-surface-variant hover:text-md-on-surface'"
+                :disabled="store.isBusy('updateSettings')"
+                @click="store.updateSettings({ ...store.settings.value, close_behavior: 'minimize_to_tray', minimize_to_tray: true })"
+              >
+                {{ t.closeMinimizeTray }}
+              </button>
+            </div>
+          </div>
+          <p class="text-[11px] text-md-on-surface-variant/80 m-0">
+            {{ t.closeBehaviorHint }}
+          </p>
         </div>
 
         <div class="flex items-center justify-between">

@@ -9,8 +9,8 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::docker::{gather_docker_containers, DockerContainer};
 use crate::firewall::{
-    gather_firewall_rules, open_firewall_ports, close_firewall_ports, sync_policy_firewall_rules,
-    FirewallBitmap, FirewallRuleEntry,
+    close_firewall_ports, gather_firewall_rules, open_firewall_ports, sync_policy_firewall_rules,
+    sync_policy_firewall_rules_with_existing, FirewallBitmap, FirewallRuleEntry,
 };
 use crate::loopback_bridge::LoopbackBridgeManager;
 use crate::netsh::{self, show_all_rules, BatchSummary};
@@ -21,7 +21,8 @@ use crate::policy::{
 use crate::port_spec::{format_compact_port_spec, parse_port_spec, subtract_port_sets};
 use crate::win_net::{collect_win_net_snapshot, WinNetSnapshot, WinPortState};
 use crate::wsl_watcher::{
-    scan_running_distros, WatcherStatus, WslBindScope, WslDistroInfo, WslScanResult,
+    classify_service_category, scan_running_distros, ServiceCategory, WatcherStatus,
+    WslBindScope, WslDistroInfo, WslScanResult,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -55,12 +56,23 @@ pub struct PortProxyRule {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ServiceVisibilityItem {
+    pub distro: String,
+    pub connect_port: u16,
+    pub alias: Option<String>,
+    pub service_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DiscoveredService {
     pub id: String,
     pub distro: String,
     pub service_name: String,
     pub alias: Option<String>,
     pub process_name: Option<String>,
+    pub framework: Option<String>,
+    pub category: ServiceCategory,
+    pub project_dir: Option<String>,
     pub docker_container: Option<String>,
     pub docker_project: Option<String>,
     pub connect_addr: String,
@@ -396,6 +408,7 @@ impl AppState {
                     sock.bind_scope,
                     &sock.distro,
                     sock.process_name.as_deref(),
+                    sock.framework.as_deref(),
                     &docker_projects,
                 ) {
                     let replace = match matched_policy {
@@ -758,20 +771,22 @@ impl AppState {
                 }
             }
         }
+        let mut pinned_lan_ports: Vec<u16> = Vec::new();
         for pin in &pinned {
             if pin.visibility == ServiceVisibility::Lan {
                 let pid = pin_policy_id(&pin.id);
                 if let Some(ports) = policy_lan_ports.get(&pid) {
-                    if !ports.is_empty() {
-                        desired_fw_policies.push((
-                            format!("Pin-{}", pin.id),
-                            format_compact_port_spec(ports),
-                        ));
-                    }
+                    pinned_lan_ports.extend(ports.iter().copied());
                 }
             }
         }
-        self.sync_policy_fw_cached(&desired_fw_policies).await;
+        if !pinned_lan_ports.is_empty() {
+            desired_fw_policies.push((
+                "Pinned".to_string(),
+                format_compact_port_spec(&pinned_lan_ports),
+            ));
+        }
+        let mutated_fw = self.sync_policy_fw_cached(&desired_fw_policies).await;
 
         *self.conflicts.lock().await = new_conflicts;
         {
@@ -787,20 +802,22 @@ impl AppState {
                 .await
                 .unwrap_or_default();
             *self.cached_netsh.write().await = rows;
-            let (fw, _, _) = tokio::task::spawn_blocking(gather_firewall_rules)
-                .await
-                .unwrap_or_default();
-            *self.cached_fw.write().await = fw;
             let win = tokio::task::spawn_blocking(collect_win_net_snapshot)
                 .await
                 .unwrap_or_default();
             *self.cached_win_net.write().await = win;
         }
+        if mutated_netsh || mutated_fw {
+            let (fw, _, _) = tokio::task::spawn_blocking(gather_firewall_rules)
+                .await
+                .unwrap_or_default();
+            *self.cached_fw.write().await = fw;
+        }
 
         let _ = app.emit("services-updated", ());
     }
 
-    async fn sync_policy_fw_cached(&self, desired: &[(String, String)]) {
+    async fn sync_policy_fw_cached(&self, desired: &[(String, String)]) -> bool {
         let mut sorted = desired.to_vec();
         sorted.sort();
         let sig = sorted
@@ -810,15 +827,20 @@ impl AppState {
             .join(";");
         let mut last = self.last_policy_fw_sig.lock().await;
         if last.as_deref() == Some(sig.as_str()) {
-            return;
+            return false;
         }
+        let existing_fw = self.cached_fw.read().await.clone();
         let cloned = sorted.clone();
-        if tokio::task::spawn_blocking(move || sync_policy_firewall_rules(&cloned))
-            .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false)
+        match tokio::task::spawn_blocking(move || {
+            sync_policy_firewall_rules_with_existing(&existing_fw, &cloned)
+        })
+        .await
         {
-            *last = Some(sig);
+            Ok(Ok(mutated)) => {
+                *last = Some(sig);
+                mutated
+            }
+            _ => false,
         }
     }
 
@@ -916,8 +938,156 @@ impl AppState {
             *self.cached_fw.write().await = fw;
         }
 
-        self.reconcile(app, true).await;
+        self.reconcile(app, false).await;
         Ok(())
+    }
+
+    pub async fn set_services_visibility_batch(
+        &self,
+        app: &AppHandle,
+        items: Vec<ServiceVisibilityItem>,
+        visibility: ServiceVisibility,
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+
+        let (netsh_rows, managed_rules, fw_rules) = {
+            let rows = self.cached_netsh.read().await.clone();
+            let fw = self.cached_fw.read().await.clone();
+            let guard = self.policy_store.read().await;
+            (rows, guard.managed.rules.clone(), fw)
+        };
+        let fw_bitmap = FirewallBitmap::from_rules(&fw_rules);
+        let managed_set: HashSet<(String, u16)> = managed_rules
+            .iter()
+            .filter(|m| m.transport == RuleTransport::Netsh)
+            .map(|m| (m.listen_addr.clone(), m.listen_port))
+            .collect();
+
+        let mut manual_targets_to_delete: Vec<(String, u16)> = Vec::new();
+        let mut fw_ports_open: Vec<u16> = Vec::new();
+        let mut fw_ports_close: Vec<u16> = Vec::new();
+        let mut fw_open_set: HashSet<u16> = HashSet::new();
+        let mut fw_close_set: HashSet<u16> = HashSet::new();
+        let mut pin_updates: Vec<(ServiceVisibilityItem, Option<(String, u16)>, bool)> = Vec::new();
+
+        for item in &items {
+            let manual = netsh_rows.iter().find_map(|(la, lp, _, cp)| {
+                let lp_u16 = lp.parse::<u16>().ok()?;
+                let cp_u16 = cp.parse::<u16>().ok()?;
+                if cp_u16 == item.connect_port && !managed_set.contains(&(la.clone(), lp_u16)) {
+                    Some((la.clone(), lp_u16))
+                } else {
+                    None
+                }
+            });
+            let mut item_fw_changed = false;
+            if visibility == ServiceVisibility::Stopped {
+                if let Some((la, lp)) = &manual {
+                    manual_targets_to_delete.push((la.clone(), *lp));
+                    if fw_bitmap.is_open(*lp) && fw_close_set.insert(*lp) {
+                        fw_ports_close.push(*lp);
+                    }
+                    item_fw_changed = true;
+                }
+            } else if let Some((_, lp)) = &manual {
+                if visibility == ServiceVisibility::Lan {
+                    if !fw_bitmap.is_open(*lp) {
+                        if fw_open_set.insert(*lp) {
+                            fw_ports_open.push(*lp);
+                        }
+                        item_fw_changed = true;
+                    }
+                } else if fw_bitmap.is_open(*lp) {
+                    if fw_close_set.insert(*lp) {
+                        fw_ports_close.push(*lp);
+                    }
+                    item_fw_changed = true;
+                }
+            }
+            pin_updates.push((item.clone(), manual, item_fw_changed));
+        }
+
+        let mut mutated_count = 0usize;
+        if !manual_targets_to_delete.is_empty() {
+            netsh::delete_rules_batch(&manual_targets_to_delete).await?;
+        }
+        let mut refresh_fw = false;
+        if !fw_ports_open.is_empty() {
+            tokio::task::spawn_blocking(move || open_firewall_ports(&fw_ports_open))
+                .await
+                .map_err(|e| e.to_string())??;
+            refresh_fw = true;
+        }
+        if !fw_ports_close.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || close_firewall_ports(&fw_ports_close)).await;
+            refresh_fw = true;
+        }
+
+        {
+            let mut guard = self.policy_store.write().await;
+            let mut changed = false;
+            for (item, manual, item_mutated) in pin_updates {
+                if item_mutated {
+                    mutated_count += 1;
+                }
+                if manual.is_some() && visibility != ServiceVisibility::Stopped {
+                    continue;
+                }
+                if let Some(pin) = guard.data.pinned.iter_mut().find(|p| {
+                    p.distro.eq_ignore_ascii_case(&item.distro)
+                        && p.connect_port == item.connect_port
+                }) {
+                    if pin.visibility != visibility {
+                        pin.visibility = visibility;
+                        changed = true;
+                        if !item_mutated {
+                            mutated_count += 1;
+                        }
+                    }
+                } else if visibility != ServiceVisibility::Stopped {
+                    let id = format!(
+                        "{}-{}",
+                        item.distro.to_lowercase().replace(' ', "_"),
+                        item.connect_port
+                    );
+                    guard.data.pinned.push(PinnedService {
+                        id,
+                        distro: item.distro,
+                        connect_port: item.connect_port,
+                        preferred_listen_port: item.connect_port,
+                        alias: item.alias.unwrap_or_default(),
+                        service_name: item
+                            .service_name
+                            .unwrap_or_else(|| format!("port-{}", item.connect_port)),
+                        visibility,
+                        auto_avoid_conflict: true,
+                    });
+                    changed = true;
+                    if !item_mutated {
+                        mutated_count += 1;
+                    }
+                }
+            }
+            if changed {
+                guard.save_policies()?;
+            }
+        }
+
+        if refresh_fw {
+            let (fw, _, _) = tokio::task::spawn_blocking(gather_firewall_rules)
+                .await
+                .unwrap_or_default();
+            *self.cached_fw.write().await = fw;
+        }
+
+        if mutated_count == 0 {
+            return Ok(0);
+        }
+
+        self.reconcile(app, false).await;
+        Ok(mutated_count)
     }
 
     pub async fn cleanup_idle_rules(&self, app: &AppHandle) -> Result<BatchSummary, String> {
@@ -1152,11 +1322,19 @@ impl AppState {
                 cp_u16 == sock.port && !managed_by_netsh_key.contains_key(&(la.clone(), lp_u16))
             });
 
+            let semantic_label = match (&sock.framework, &sock.project_dir, &sock.process_name) {
+                (Some(fw), Some(dir), _) => Some(format!("{fw} · {dir}")),
+                (Some(fw), None, _) => Some(fw.clone()),
+                (None, Some(dir), Some(proc_name)) => Some(format!("{proc_name} · {dir}")),
+                (None, None, Some(proc_name)) => Some(proc_name.clone()),
+                _ => None,
+            };
+
             let service_name = pin
                 .filter(|p| !p.alias.trim().is_empty())
                 .map(|p| p.alias.clone())
                 .or_else(|| docker_container.clone())
-                .or_else(|| sock.process_name.clone())
+                .or(semantic_label)
                 .unwrap_or_else(|| format!("port-{}", sock.port));
 
             let (listen_addr, listen_port, source, policy_id, transport, avoided_from) =
@@ -1244,12 +1422,22 @@ impl AppState {
                 .get(&key)
                 .map(|(at, grace)| grace.saturating_sub(at.elapsed().as_secs()));
 
+            let category = classify_service_category(
+                sock.framework.as_deref(),
+                sock.process_name.as_deref(),
+                docker_container.as_deref(),
+                sock.port,
+            );
+
             services.push(DiscoveredService {
                 id: key,
                 distro: sock.distro.clone(),
                 service_name,
                 alias: pin.map(|p| p.alias.clone()).filter(|s| !s.is_empty()),
                 process_name: sock.process_name.clone(),
+                framework: sock.framework.clone(),
+                category,
+                project_dir: sock.project_dir.clone(),
                 docker_container,
                 docker_project,
                 connect_addr: sock.wsl_ip.clone(),
@@ -1297,6 +1485,14 @@ impl AppState {
                     Some(pin.alias.clone())
                 },
                 process_name: None,
+                framework: None,
+                category: classify_service_category(
+                    None,
+                    None,
+                    Some(pin.service_name.as_str()),
+                    pin.connect_port,
+                ),
+                project_dir: None,
                 docker_container: None,
                 docker_project: None,
                 connect_addr: String::new(),

@@ -12,6 +12,6 @@
 - ❌ Don't add comments
 
 ## Windows Local Build (from WSL2)
-- Use `pnpm build:win` (runs `scripts/build-win.sh`) or `pnpm build:win -- --run` to build and test the Windows binary locally without waiting for GitHub Actions.
-- It builds `dist/` in WSL, mirrors source + `dist/` to `%LOCALAPPDATA%\WSLForward-build` via `robocopy.exe` (preserving Windows `target/` for fast incremental builds), and compiles via `cargo.exe build --release --features tauri/custom-protocol` so `dist/` assets are embedded (without `tauri/custom-protocol`, Tauri runs in dev mode looking for `http://localhost:1420`).
+- Use `pnpm build:win` (runs `scripts/build-win.sh`) or `pnpm build:win -- --run` to build and test the Windows binary locally without waiting for GitHub Actions (defaults to fast incremental `debug` mode with DevTools; pass `--release` for an optimized release binary).
+- It builds `dist/` in WSL, mirrors source + `dist/` to `%LOCALAPPDATA%\WSLForward-build` via `robocopy.exe` (preserving Windows `target/` for fast incremental builds), and compiles via `cargo.exe build --features tauri/custom-protocol` so `dist/` assets are embedded (without `tauri/custom-protocol`, Tauri runs in dev mode looking for `http://localhost:1420`).
 - Output: `%LOCALAPPDATA%\WSLForward-build\WSLForward.exe` (or `WSLForward-new.exe` if the old process is still running in the tray).

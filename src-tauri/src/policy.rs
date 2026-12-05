@@ -83,11 +83,21 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    #[default]
+    DirectExit,
+    MinimizeToTray,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
     pub auto_forward_paused: bool,
     pub emergency_stop: bool,
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
     pub cleanup_auto_on_exit: bool,
     #[serde(default = "default_true")]
     pub auto_cleanup_idle_rules: bool,
@@ -98,7 +108,8 @@ impl Default for AppSettings {
         Self {
             auto_forward_paused: false,
             emergency_stop: false,
-            minimize_to_tray: true,
+            minimize_to_tray: false,
+            close_behavior: CloseBehavior::DirectExit,
             cleanup_auto_on_exit: false,
             auto_cleanup_idle_rules: true,
         }
@@ -173,6 +184,7 @@ pub fn policy_matches_service(
     bind_scope: WslBindScope,
     distro: &str,
     process_name: Option<&str>,
+    framework: Option<&str>,
     docker_projects: &[&str],
 ) -> bool {
     if !policy.enabled || policy.visibility == ServiceVisibility::Stopped {
@@ -192,16 +204,20 @@ pub fn policy_matches_service(
             ports.contains(&service_port)
         }
         PolicyMatchType::Process => {
-            let Some(proc_name) = process_name else {
+            let hay = format!(
+                "{} {}",
+                process_name.unwrap_or_default().to_lowercase(),
+                framework.unwrap_or_default().to_lowercase()
+            );
+            if hay.trim().is_empty() {
                 return false;
-            };
-            let proc_lower = proc_name.to_lowercase();
+            }
             policy
                 .process_patterns
                 .iter()
                 .map(|p| p.trim().to_lowercase())
                 .filter(|p| !p.is_empty())
-                .any(|pat| proc_lower.contains(&pat))
+                .any(|pat| hay.contains(&pat))
         }
         PolicyMatchType::DockerProject => {
             let wanted: HashSet<String> = policy
@@ -251,20 +267,21 @@ mod tests {
     #[test]
     fn matches_all_policy_types_and_exclusions() {
         let p_range = sample_policy(PolicyMatchType::PortRange);
-        assert!(policy_matches_service(&p_range, 5000, WslBindScope::Any, "Ubuntu", None, &[]));
-        assert!(!policy_matches_service(&p_range, 5005, WslBindScope::Any, "Ubuntu", None, &[]));
-        assert!(!policy_matches_service(&p_range, 4999, WslBindScope::Any, "Ubuntu", None, &[]));
+        assert!(policy_matches_service(&p_range, 5000, WslBindScope::Any, "Ubuntu", None, None, &[]));
+        assert!(!policy_matches_service(&p_range, 5005, WslBindScope::Any, "Ubuntu", None, None, &[]));
+        assert!(!policy_matches_service(&p_range, 4999, WslBindScope::Any, "Ubuntu", None, None, &[]));
 
         let mut p_proc = sample_policy(PolicyMatchType::Process);
         p_proc.include_loopback = false;
-        assert!(policy_matches_service(&p_proc, 3000, WslBindScope::Any, "Ubuntu", Some("node"), &[]));
-        assert!(!policy_matches_service(&p_proc, 3000, WslBindScope::Loopback, "Ubuntu", Some("node"), &[]));
+        assert!(policy_matches_service(&p_proc, 3000, WslBindScope::Any, "Ubuntu", Some("node"), None, &[]));
+        assert!(policy_matches_service(&p_proc, 5173, WslBindScope::Any, "Ubuntu", Some("node"), Some("vite"), &[]));
+        assert!(!policy_matches_service(&p_proc, 3000, WslBindScope::Loopback, "Ubuntu", Some("node"), None, &[]));
 
         let p_docker = sample_policy(PolicyMatchType::DockerProject);
-        assert!(policy_matches_service(&p_docker, 8080, WslBindScope::Any, "Ubuntu", None, &["shop-app"]));
-        assert!(!policy_matches_service(&p_docker, 8080, WslBindScope::Any, "Ubuntu", None, &["other"]));
+        assert!(policy_matches_service(&p_docker, 8080, WslBindScope::Any, "Ubuntu", None, None, &["shop-app"]));
+        assert!(!policy_matches_service(&p_docker, 8080, WslBindScope::Any, "Ubuntu", None, None, &["other"]));
 
         let p_distro = sample_policy(PolicyMatchType::Distro);
-        assert!(policy_matches_service(&p_distro, 9000, WslBindScope::Any, "ubuntu", None, &[]));
+        assert!(policy_matches_service(&p_distro, 9000, WslBindScope::Any, "ubuntu", None, None, &[]));
     }
 }

@@ -279,15 +279,13 @@ pub fn open_firewall_ports(ports: &[u16]) -> Result<(), String> {
     add_firewall_range_rule(&name, &compact)
 }
 
-pub fn sync_policy_firewall_rules(desired_lan_policies: &[(String, String)]) -> Result<(), String> {
-    let (existing_rules, err, _) = gather_firewall_rules();
-    if let Some(e) = err {
-        return Err(e);
-    }
-
+pub fn sync_policy_firewall_rules_with_existing(
+    existing_rules: &[FirewallRuleEntry],
+    desired_lan_policies: &[(String, String)],
+) -> Result<bool, String> {
     let mut existing_policy_map: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    for r in &existing_rules {
+    for r in existing_rules {
         if r.name.starts_with(POLICY_FIREWALL_PREFIX) {
             existing_policy_map.insert(r.name.clone(), r.local_port.clone());
         }
@@ -335,7 +333,7 @@ pub fn sync_policy_firewall_rules(desired_lan_policies: &[(String, String)]) -> 
     }
 
     if ops.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut script = String::from("$ErrorActionPreference = 'Stop'\ntry {\n");
@@ -344,7 +342,17 @@ pub fn sync_policy_firewall_rules(desired_lan_policies: &[(String, String)]) -> 
         script.push('\n');
     }
     script.push_str("} catch {\n    Write-Error $_\n    exit 1\n}\n");
-    run_firewall_script(&script)
+    run_firewall_script(&script)?;
+    Ok(true)
+}
+
+pub fn sync_policy_firewall_rules(desired_lan_policies: &[(String, String)]) -> Result<(), String> {
+    let (existing_rules, err, _) = gather_firewall_rules();
+    if let Some(e) = err {
+        return Err(e);
+    }
+    sync_policy_firewall_rules_with_existing(&existing_rules, desired_lan_policies)?;
+    Ok(())
 }
 
 #[cfg(test)]

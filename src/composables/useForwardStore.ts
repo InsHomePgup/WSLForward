@@ -13,6 +13,7 @@ import type {
   PinnedService,
   PortProxyRule,
   ServiceVisibility,
+  ServiceVisibilityItem,
   SyncRuleTarget,
   SyncSummary,
   WatcherStatus,
@@ -38,7 +39,8 @@ const dockerContainers = ref<DockerContainer[]>([])
 const settings = ref<AppSettings>({
   auto_forward_paused: false,
   emergency_stop: false,
-  minimize_to_tray: true,
+  minimize_to_tray: false,
+  close_behavior: 'direct_exit',
   cleanup_auto_on_exit: false,
   auto_cleanup_idle_rules: true,
 })
@@ -210,6 +212,47 @@ export function useForwardStore() {
       catch (e) {
         const msg = String(e)
         clog(`Visibility update failed: ${msg}`, 'error')
+        showToast(msg, 'error')
+      }
+    })
+  }
+
+  async function setServicesVisibilityBatch(items: DiscoveredService[], visibility: ServiceVisibility) {
+    if (items.length === 0)
+      return
+    const actionable = items.filter(svc => svc.visibility !== visibility)
+    const skipped = items.length - actionable.length
+    if (actionable.length === 0) {
+      showToast(formatMsg(t.value.toastBatchAlreadySynced, { n: items.length }), 'info')
+      return
+    }
+    await withBusy('batchVis', async () => {
+      clog(`Batch setting ${actionable.length} service(s) → ${visibility} (skipped ${skipped})`)
+      try {
+        const payload: ServiceVisibilityItem[] = actionable.map(svc => ({
+          distro: svc.distro,
+          connect_port: svc.connect_port,
+          alias: svc.alias,
+          service_name: svc.service_name,
+        }))
+        const updated = await invoke<number>('set_services_visibility_batch', {
+          items: payload,
+          visibility,
+        })
+        if (updated === 0) {
+          showToast(formatMsg(t.value.toastBatchAlreadySynced, { n: items.length }), 'info')
+        }
+        else if (skipped > 0) {
+          showToast(formatMsg(t.value.toastBatchSkipped, { updated, skipped }), 'success')
+        }
+        else {
+          showToast(formatMsg(t.value.toastBatchVisUpdated, { n: updated }), 'success')
+        }
+        await refresh(false, false)
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Batch visibility update failed: ${msg}`, 'error')
         showToast(msg, 'error')
       }
     })
@@ -702,6 +745,7 @@ export function useForwardStore() {
     detectIp,
     refresh,
     setServiceVisibility,
+    setServicesVisibilityBatch,
     togglePin,
     updatePinnedAlias,
     promoteAutoToManual,
