@@ -1,0 +1,1281 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Mutex, RwLock};
+
+use crate::docker::{gather_docker_containers, DockerContainer};
+use crate::firewall::{
+    gather_firewall_rules, open_firewall_ports, close_firewall_ports, sync_policy_firewall_rules,
+    FirewallBitmap, FirewallRuleEntry,
+};
+use crate::loopback_bridge::LoopbackBridgeManager;
+use crate::netsh::{self, show_all_rules};
+use crate::policy::{
+    policy_matches_service, AppSettings, AutoForwardPolicy, ManagedRuleRecord, PinnedService,
+    PolicyMatchType, PolicyStore, RuleSource, RuleTransport, ServiceVisibility,
+};
+use crate::port_spec::{format_compact_port_spec, parse_port_spec, subtract_port_sets};
+use crate::win_net::{collect_win_net_snapshot, WinNetSnapshot, WinPortState};
+use crate::wsl_watcher::{
+    scan_running_distros, WatcherStatus, WslBindScope, WslDistroInfo, WslScanResult,
+};
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DockerMatch {
+    pub name: String,
+    pub host_port: u16,
+    pub container_port: Option<u16>,
+    pub proto: String,
+    pub compose_project: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PortProxyRule {
+    pub listen_addr: String,
+    pub listen_port: String,
+    pub connect_addr: String,
+    pub connect_port: String,
+    pub win_open: bool,
+    pub firewall_open: bool,
+    pub wsl_running: bool,
+    pub docker_matches: Vec<DockerMatch>,
+    pub source: RuleSource,
+    pub policy_id: Option<String>,
+    pub transport: RuleTransport,
+    pub wsl_bind: String,
+    pub win_state: String,
+    pub conflict_pid: Option<u32>,
+    pub in_excluded_range: bool,
+    pub avoided_from: Option<u16>,
+    pub pending_remove_in_secs: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DiscoveredService {
+    pub id: String,
+    pub distro: String,
+    pub service_name: String,
+    pub alias: Option<String>,
+    pub process_name: Option<String>,
+    pub docker_container: Option<String>,
+    pub docker_project: Option<String>,
+    pub connect_addr: String,
+    pub connect_port: u16,
+    pub listen_addr: String,
+    pub listen_port: Option<u16>,
+    pub wsl_bind: String,
+    pub wsl_live: bool,
+    pub visibility: ServiceVisibility,
+    pub source: RuleSource,
+    pub policy_id: Option<String>,
+    pub policy_name: Option<String>,
+    pub transport: Option<RuleTransport>,
+    pub win_state: String,
+    pub conflict_pid: Option<u32>,
+    pub in_excluded_range: bool,
+    pub avoided_from: Option<u16>,
+    pub pinned: bool,
+    pub pinned_id: Option<String>,
+    pub pending_remove_in_secs: Option<u64>,
+    pub localhost_forwarded: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HubSnapshot {
+    pub services: Vec<DiscoveredService>,
+    pub rules: Vec<PortProxyRule>,
+    pub policies: Vec<AutoForwardPolicy>,
+    pub pinned: Vec<PinnedService>,
+    pub distros: Vec<WslDistroInfo>,
+    pub docker_containers: Vec<DockerContainer>,
+    pub settings: AppSettings,
+    pub watcher_status: WatcherStatus,
+    pub lan_ips: Vec<String>,
+    pub excluded_ranges: Vec<(u16, u16)>,
+    pub wsl_ports: Vec<u16>,
+    pub errors: Vec<String>,
+    pub debug_log: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ConflictRecord {
+    pid: Option<u32>,
+    excluded: bool,
+}
+
+pub struct AppState {
+    pub policy_store: RwLock<PolicyStore>,
+    pub bridge: LoopbackBridgeManager,
+    pending_removals: Mutex<HashMap<String, (Instant, u64)>>,
+    conflicts: Mutex<HashMap<String, ConflictRecord>>,
+    cached_wsl: RwLock<WslScanResult>,
+    cached_docker: RwLock<Vec<DockerContainer>>,
+    pub cached_win_net: RwLock<WinNetSnapshot>,
+    pub cached_netsh: RwLock<Vec<(String, String, String, String)>>,
+    pub cached_fw: RwLock<Vec<FirewallRuleEntry>>,
+    cached_errors: RwLock<Vec<String>>,
+    cached_debug_log: RwLock<Vec<String>>,
+    last_policy_fw_sig: Mutex<Option<String>>,
+    pub watcher_paused: Arc<AtomicBool>,
+    pub quitting: Arc<AtomicBool>,
+    reconcile_lock: Mutex<()>,
+}
+
+fn managed_key(distro: &str, port: u16) -> String {
+    format!("{}::{port}", distro.to_lowercase())
+}
+
+fn pin_policy_id(pin_id: &str) -> String {
+    format!("pin:{pin_id}")
+}
+
+fn format_win_state(state: &WinPortState) -> (&'static str, Option<u32>) {
+    match state {
+        WinPortState::Listening => ("listening", None),
+        WinPortState::PortConflict { pid } => ("port_conflict", Some(*pid)),
+        WinPortState::Closed => ("closed", None),
+    }
+}
+
+impl AppState {
+    pub fn new(app_data_dir: PathBuf) -> Self {
+        let store = PolicyStore::load(&app_data_dir);
+        let paused = store.data.settings.auto_forward_paused || store.data.settings.emergency_stop;
+        Self {
+            policy_store: RwLock::new(store),
+            bridge: LoopbackBridgeManager::new(),
+            pending_removals: Mutex::new(HashMap::new()),
+            conflicts: Mutex::new(HashMap::new()),
+            cached_wsl: RwLock::new(WslScanResult::default()),
+            cached_docker: RwLock::new(Vec::new()),
+            cached_win_net: RwLock::new(WinNetSnapshot::default()),
+            cached_netsh: RwLock::new(Vec::new()),
+            cached_fw: RwLock::new(Vec::new()),
+            cached_errors: RwLock::new(Vec::new()),
+            cached_debug_log: RwLock::new(Vec::new()),
+            last_policy_fw_sig: Mutex::new(None),
+            watcher_paused: Arc::new(AtomicBool::new(paused)),
+            quitting: Arc::new(AtomicBool::new(false)),
+            reconcile_lock: Mutex::new(()),
+        }
+    }
+
+    pub async fn refresh_sources(&self) {
+        let start = Instant::now();
+        let netsh_task = tokio::task::spawn_blocking(show_all_rules);
+        let wsl_task = tokio::task::spawn_blocking(scan_running_distros);
+        let docker_task = tokio::task::spawn_blocking(gather_docker_containers);
+        let fw_task = tokio::task::spawn_blocking(gather_firewall_rules);
+        let win_task = tokio::task::spawn_blocking(collect_win_net_snapshot);
+
+        let mut errors = Vec::new();
+        let mut debug_log = Vec::new();
+
+        let netsh_rows = match netsh_task.await {
+            Ok((rows, err_opt, log)) => {
+                debug_log.push(log);
+                if let Some(e) = err_opt {
+                    errors.push(e);
+                }
+                rows
+            }
+            Err(e) => {
+                errors.push(format!("netsh task failed: {e}"));
+                Vec::new()
+            }
+        };
+
+        let wsl_scan = match wsl_task.await {
+            Ok(scan) => {
+                debug_log.extend(scan.logs.clone());
+                scan
+            }
+            Err(e) => {
+                errors.push(format!("WSL scan task failed: {e}"));
+                WslScanResult::default()
+            }
+        };
+
+        let containers = match docker_task.await {
+            Ok((c, logs)) => {
+                debug_log.extend(logs);
+                c
+            }
+            Err(e) => {
+                errors.push(format!("Docker scan task failed: {e}"));
+                Vec::new()
+            }
+        };
+
+        let fw_rules = match fw_task.await {
+            Ok((rules, err_opt, log)) => {
+                if !log.is_empty() {
+                    debug_log.push(log);
+                }
+                if let Some(e) = err_opt {
+                    errors.push(e);
+                }
+                rules
+            }
+            Err(e) => {
+                errors.push(format!("Firewall scan task failed: {e}"));
+                Vec::new()
+            }
+        };
+
+        let win_snap = match win_task.await {
+            Ok(snap) => {
+                debug_log.push(format!(
+                    "[win_net] {} listeners, {} LAN IPs, {} excluded ranges",
+                    snap.listeners.len(),
+                    snap.lan_ips.len(),
+                    snap.excluded_ranges.len()
+                ));
+                snap
+            }
+            Err(e) => {
+                errors.push(format!("Windows network scan failed: {e}"));
+                WinNetSnapshot::default()
+            }
+        };
+
+        debug_log.push(format!("[refresh_sources] {:?}", start.elapsed()));
+
+        *self.cached_netsh.write().await = netsh_rows;
+        *self.cached_wsl.write().await = wsl_scan;
+        *self.cached_docker.write().await = containers;
+        *self.cached_fw.write().await = fw_rules;
+        *self.cached_win_net.write().await = win_snap;
+        *self.cached_errors.write().await = errors;
+        *self.cached_debug_log.write().await = debug_log;
+    }
+
+    pub async fn reconcile(&self, app: &AppHandle, refresh_first: bool) {
+        let _lock = self.reconcile_lock.lock().await;
+        if refresh_first {
+            self.refresh_sources().await;
+        }
+
+        let (policies, pinned, settings, existing_managed) = {
+            let guard = self.policy_store.read().await;
+            (
+                guard.data.policies.clone(),
+                guard.data.pinned.clone(),
+                guard.data.settings.clone(),
+                guard.managed.rules.clone(),
+            )
+        };
+
+        self.watcher_paused.store(
+            settings.auto_forward_paused || settings.emergency_stop,
+            Ordering::SeqCst,
+        );
+
+        let wsl_scan = self.cached_wsl.read().await.clone();
+        let containers = self.cached_docker.read().await.clone();
+        let win_snap = self.cached_win_net.read().await.clone();
+        let netsh_rows = self.cached_netsh.read().await.clone();
+
+        if settings.emergency_stop {
+            self.bridge.stop_all().await;
+            let netsh_targets: Vec<(String, u16)> = existing_managed
+                .iter()
+                .filter(|m| m.transport == RuleTransport::Netsh)
+                .map(|m| (m.listen_addr.clone(), m.listen_port))
+                .collect();
+            if !netsh_targets.is_empty() {
+                let _ = netsh::delete_rules_batch(&netsh_targets).await;
+            }
+            self.sync_policy_fw_cached(&[]).await;
+            self.pending_removals.lock().await.clear();
+            self.conflicts.lock().await.clear();
+            {
+                let mut guard = self.policy_store.write().await;
+                guard.managed.rules.clear();
+                let _ = guard.save_managed();
+            }
+            self.refresh_sources().await;
+            let _ = app.emit("services-updated", ());
+            return;
+        }
+
+        let existing_managed_keys: HashSet<(String, u16)> = existing_managed
+            .iter()
+            .filter(|m| m.transport == RuleTransport::Netsh)
+            .map(|m| (m.listen_addr.clone(), m.listen_port))
+            .collect();
+
+        let manual_netsh_ports: HashSet<(String, u16)> = netsh_rows
+            .iter()
+            .filter_map(|(la, lp, _, _)| {
+                let p = lp.parse::<u16>().ok()?;
+                let key = (la.clone(), p);
+                if existing_managed_keys.contains(&key) {
+                    None
+                } else {
+                    Some(key)
+                }
+            })
+            .collect();
+
+        let mut reserved_listen_ports: HashSet<u16> =
+            manual_netsh_ports.iter().map(|(_, p)| *p).collect();
+
+        let existing_managed_map: HashMap<String, ManagedRuleRecord> = existing_managed
+            .iter()
+            .map(|m| (managed_key(&m.distro, m.connect_port), m.clone()))
+            .collect();
+
+        struct DesiredAction {
+            key: String,
+            distro: String,
+            connect_addr: String,
+            connect_port: u16,
+            preferred_listen: u16,
+            policy_id: String,
+            visibility: ServiceVisibility,
+            wsl_bind: WslBindScope,
+            auto_avoid: bool,
+        }
+
+        let mut desired: Vec<DesiredAction> = Vec::new();
+        let mut live_keys = HashSet::new();
+
+        for sock in &wsl_scan.sockets {
+            let key = managed_key(&sock.distro, sock.port);
+            live_keys.insert(key.clone());
+
+            let docker_projects: Vec<&str> = containers
+                .iter()
+                .filter(|c| {
+                    c.ports
+                        .iter()
+                        .any(|p| p.host_port == sock.port || p.container_port == Some(sock.port))
+                })
+                .filter_map(|c| c.compose_project.as_deref())
+                .collect();
+
+            if let Some(pin) = pinned
+                .iter()
+                .find(|p| p.distro.eq_ignore_ascii_case(&sock.distro) && p.connect_port == sock.port)
+            {
+                if pin.visibility != ServiceVisibility::Stopped {
+                    desired.push(DesiredAction {
+                        key,
+                        distro: sock.distro.clone(),
+                        connect_addr: sock.wsl_ip.clone(),
+                        connect_port: sock.port,
+                        preferred_listen: pin.preferred_listen_port,
+                        policy_id: pin_policy_id(&pin.id),
+                        visibility: pin.visibility,
+                        wsl_bind: sock.bind_scope,
+                        auto_avoid: pin.auto_avoid_conflict,
+                    });
+                }
+                continue;
+            }
+
+            if settings.auto_forward_paused {
+                continue;
+            }
+
+            // Pick highest-priority matching enabled policy (LAN beats Local)
+            let mut matched_policy: Option<&AutoForwardPolicy> = None;
+            for pol in &policies {
+                if policy_matches_service(
+                    pol,
+                    sock.port,
+                    sock.bind_scope,
+                    &sock.distro,
+                    sock.process_name.as_deref(),
+                    &docker_projects,
+                ) {
+                    let replace = match matched_policy {
+                        None => true,
+                        Some(prev) => {
+                            pol.visibility == ServiceVisibility::Lan
+                                && prev.visibility != ServiceVisibility::Lan
+                        }
+                    };
+                    if replace {
+                        matched_policy = Some(pol);
+                    }
+                }
+            }
+
+            if let Some(pol) = matched_policy {
+                desired.push(DesiredAction {
+                    key,
+                    distro: sock.distro.clone(),
+                    connect_addr: sock.wsl_ip.clone(),
+                    connect_port: sock.port,
+                    preferred_listen: sock.port,
+                    policy_id: pol.id.clone(),
+                    visibility: pol.visibility,
+                    wsl_bind: sock.bind_scope,
+                    auto_avoid: pol.auto_avoid_conflict,
+                });
+            }
+        }
+
+        // Handle pending removals for managed rules whose WSL socket vanished
+        let mut pending = self.pending_removals.lock().await;
+        for key in &live_keys {
+            pending.remove(key);
+        }
+        let mut active_managed: Vec<ManagedRuleRecord> = Vec::new();
+        let mut to_delete_netsh: Vec<(String, u16)> = Vec::new();
+        let mut to_stop_bridges: Vec<u16> = Vec::new();
+        let mut mutated_netsh = false;
+
+        for old in &existing_managed {
+            let key = managed_key(&old.distro, old.connect_port);
+            if live_keys.contains(&key) {
+                continue;
+            }
+            let grace_secs = if old.policy_id.starts_with("pin:") {
+                0
+            } else {
+                policies
+                    .iter()
+                    .find(|p| p.id == old.policy_id)
+                    .map(|p| p.grace_period_secs)
+                    .unwrap_or(15)
+            };
+
+            let (started_at, _) = *pending
+                .entry(key.clone())
+                .or_insert_with(|| (Instant::now(), grace_secs));
+
+            if started_at.elapsed().as_secs() >= grace_secs {
+                pending.remove(&key);
+                match old.transport {
+                    RuleTransport::Netsh => {
+                        to_delete_netsh.push((old.listen_addr.clone(), old.listen_port));
+                    }
+                    RuleTransport::LoopbackBridge => {
+                        to_stop_bridges.push(old.listen_port);
+                    }
+                }
+            } else {
+                reserved_listen_ports.insert(old.listen_port);
+                active_managed.push(old.clone());
+            }
+        }
+        drop(pending);
+
+        let mut to_add_netsh: Vec<(String, u16, String, u16)> = Vec::new();
+        let mut to_sync_netsh: Vec<(netsh::SyncRuleTarget, String)> = Vec::new();
+        let mut new_conflicts: HashMap<String, ConflictRecord> = HashMap::new();
+        let mut policy_lan_ports: HashMap<String, Vec<u16>> = HashMap::new();
+
+        for act in desired {
+            // Do not hijack manual netsh rules on the preferred listen port
+            if manual_netsh_ports.contains(&("0.0.0.0".to_string(), act.preferred_listen))
+                || manual_netsh_ports.contains(&("*".to_string(), act.preferred_listen))
+            {
+                continue;
+            }
+
+            if act.wsl_bind == WslBindScope::Loopback {
+                if act.visibility == ServiceVisibility::Lan {
+                    let chosen_port = if let Some(prev) = existing_managed_map.get(&act.key) {
+                        if prev.transport == RuleTransport::LoopbackBridge
+                            && !reserved_listen_ports.contains(&prev.listen_port)
+                        {
+                            prev.listen_port
+                        } else {
+                            act.preferred_listen
+                        }
+                    } else if win_snap.is_port_occupied_by_other(act.preferred_listen).is_some()
+                        || win_snap.is_in_excluded_range(act.preferred_listen)
+                    {
+                        if act.auto_avoid {
+                            match win_snap.find_free_port(act.preferred_listen, &reserved_listen_ports) {
+                                Some(p) => p,
+                                None => continue,
+                            }
+                        } else {
+                            new_conflicts.insert(
+                                act.key.clone(),
+                                ConflictRecord {
+                                    pid: win_snap.is_port_occupied_by_other(act.preferred_listen),
+                                    excluded: win_snap.is_in_excluded_range(act.preferred_listen),
+                                },
+                            );
+                            continue;
+                        }
+                    } else {
+                        act.preferred_listen
+                    };
+
+                    if self
+                        .bridge
+                        .start_bridge(chosen_port, act.connect_port, &win_snap.lan_ips)
+                        .await
+                        .is_ok()
+                    {
+                        reserved_listen_ports.insert(chosen_port);
+                        policy_lan_ports
+                            .entry(act.policy_id.clone())
+                            .or_default()
+                            .push(chosen_port);
+                        active_managed.push(ManagedRuleRecord {
+                            listen_addr: "LAN".to_string(),
+                            listen_port: chosen_port,
+                            connect_addr: "127.0.0.1".to_string(),
+                            connect_port: act.connect_port,
+                            distro: act.distro,
+                            policy_id: act.policy_id,
+                            transport: RuleTransport::LoopbackBridge,
+                            wsl_bind: WslBindScope::Loopback,
+                            avoided_from: if chosen_port != act.preferred_listen {
+                                Some(act.preferred_listen)
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                } else if let Some(prev) = existing_managed_map.get(&act.key) {
+                    if prev.transport == RuleTransport::LoopbackBridge {
+                        to_stop_bridges.push(prev.listen_port);
+                    }
+                }
+                continue;
+            }
+
+            // WslBindScope::Any -> netsh portproxy
+            if act.connect_addr.is_empty() {
+                continue;
+            }
+
+            let existing_rec = existing_managed_map.get(&act.key);
+            if let Some(prev) = existing_rec {
+                if prev.transport == RuleTransport::LoopbackBridge {
+                    to_stop_bridges.push(prev.listen_port);
+                }
+            }
+
+            let (listen_port, avoided_from) = if let Some(prev) = existing_rec.filter(|p| p.transport == RuleTransport::Netsh) {
+                let conflict = win_snap.is_port_occupied_by_other(prev.listen_port);
+                let excluded = win_snap.is_in_excluded_range(prev.listen_port);
+                if conflict.is_some() || excluded {
+                    if act.auto_avoid {
+                        if let Some(alt) = win_snap.find_free_port(act.preferred_listen, &reserved_listen_ports) {
+                            to_delete_netsh.push((prev.listen_addr.clone(), prev.listen_port));
+                            (alt, if alt != act.preferred_listen { Some(act.preferred_listen) } else { None })
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        new_conflicts.insert(act.key.clone(), ConflictRecord { pid: conflict, excluded });
+                        continue;
+                    }
+                } else {
+                    (prev.listen_port, prev.avoided_from)
+                }
+            } else {
+                let conflict = win_snap.is_port_occupied_by_other(act.preferred_listen);
+                let excluded = win_snap.is_in_excluded_range(act.preferred_listen);
+                let reserved = reserved_listen_ports.contains(&act.preferred_listen);
+                if conflict.is_some() || excluded || reserved {
+                    if act.auto_avoid {
+                        match win_snap.find_free_port(act.preferred_listen, &reserved_listen_ports) {
+                            Some(alt) => (alt, Some(act.preferred_listen)),
+                            None => continue,
+                        }
+                    } else {
+                        new_conflicts.insert(act.key.clone(), ConflictRecord { pid: conflict, excluded });
+                        continue;
+                    }
+                } else {
+                    (act.preferred_listen, None)
+                }
+            };
+
+            reserved_listen_ports.insert(listen_port);
+
+            let live_netsh_entry = netsh_rows.iter().find(|(la, lp, _, _)| {
+                la == "0.0.0.0" && lp.parse::<u16>().ok() == Some(listen_port)
+            });
+
+            match live_netsh_entry {
+                Some((_, _, ca, cp)) if ca == &act.connect_addr && cp == &act.connect_port.to_string() => {}
+                Some(_) => {
+                    to_sync_netsh.push((
+                        netsh::SyncRuleTarget {
+                            listen_addr: "0.0.0.0".to_string(),
+                            listen_port: listen_port.to_string(),
+                            connect_port: act.connect_port.to_string(),
+                        },
+                        act.connect_addr.clone(),
+                    ));
+                }
+                None => {
+                    to_add_netsh.push((
+                        "0.0.0.0".to_string(),
+                        listen_port,
+                        act.connect_addr.clone(),
+                        act.connect_port,
+                    ));
+                }
+            }
+
+            if act.visibility == ServiceVisibility::Lan {
+                policy_lan_ports
+                    .entry(act.policy_id.clone())
+                    .or_default()
+                    .push(listen_port);
+            }
+
+            active_managed.push(ManagedRuleRecord {
+                listen_addr: "0.0.0.0".to_string(),
+                listen_port,
+                connect_addr: act.connect_addr,
+                connect_port: act.connect_port,
+                distro: act.distro,
+                policy_id: act.policy_id,
+                transport: RuleTransport::Netsh,
+                wsl_bind: WslBindScope::Any,
+                avoided_from,
+            });
+        }
+
+        // Clean up bridges no longer in active_managed
+        let active_bridge_ports: HashSet<u16> = active_managed
+            .iter()
+            .filter(|m| m.transport == RuleTransport::LoopbackBridge)
+            .map(|m| m.listen_port)
+            .collect();
+        for b in self.bridge.active_bridges().await {
+            if !active_bridge_ports.contains(&b.listen_port) {
+                to_stop_bridges.push(b.listen_port);
+            }
+        }
+        for p in to_stop_bridges {
+            self.bridge.stop_bridge(p).await;
+        }
+
+        // Remove stale netsh entries that belonged to managed rules no longer in active_managed
+        let active_netsh_ports: HashSet<(String, u16)> = active_managed
+            .iter()
+            .filter(|m| m.transport == RuleTransport::Netsh)
+            .map(|m| (m.listen_addr.clone(), m.listen_port))
+            .collect();
+        for old in &existing_managed {
+            if old.transport == RuleTransport::Netsh
+                && !active_netsh_ports.contains(&(old.listen_addr.clone(), old.listen_port))
+                && !to_delete_netsh.contains(&(old.listen_addr.clone(), old.listen_port))
+            {
+                to_delete_netsh.push((old.listen_addr.clone(), old.listen_port));
+            }
+        }
+
+        if !to_delete_netsh.is_empty() {
+            let _ = netsh::delete_rules_batch(&to_delete_netsh).await;
+            mutated_netsh = true;
+        }
+        if !to_add_netsh.is_empty() {
+            let _ = netsh::add_rules_batch(&to_add_netsh).await;
+            mutated_netsh = true;
+        }
+        if !to_sync_netsh.is_empty() {
+            // Group by destination IP
+            let mut by_ip: HashMap<String, Vec<netsh::SyncRuleTarget>> = HashMap::new();
+            for (t, ip) in to_sync_netsh {
+                by_ip.entry(ip).or_default().push(t);
+            }
+            for (ip, list) in by_ip {
+                let _ = netsh::sync_rules_batch(&list, &ip).await;
+            }
+            mutated_netsh = true;
+        }
+
+        // Sync policy firewall rules (zero PowerShell calls when policy LAN signatures are unchanged)
+        let mut desired_fw_policies: Vec<(String, String)> = Vec::new();
+        if !settings.auto_forward_paused {
+            for pol in &policies {
+                if !pol.enabled || pol.visibility != ServiceVisibility::Lan {
+                    continue;
+                }
+                if pol.match_type == PolicyMatchType::PortRange {
+                    if let Ok(mut ports) = parse_port_spec(&pol.ports) {
+                        let ex: HashSet<u16> = pol.exclude_ports.iter().copied().collect();
+                        ports = subtract_port_sets(&ports, &ex);
+                        if !ports.is_empty() {
+                            desired_fw_policies
+                                .push((pol.id.clone(), format_compact_port_spec(&ports)));
+                        }
+                    }
+                } else if let Some(ports) = policy_lan_ports.get(&pol.id) {
+                    if !ports.is_empty() {
+                        desired_fw_policies
+                            .push((pol.id.clone(), format_compact_port_spec(ports)));
+                    }
+                }
+            }
+        }
+        for pin in &pinned {
+            if pin.visibility == ServiceVisibility::Lan {
+                let pid = pin_policy_id(&pin.id);
+                if let Some(ports) = policy_lan_ports.get(&pid) {
+                    if !ports.is_empty() {
+                        desired_fw_policies.push((
+                            format!("Pin-{}", pin.id),
+                            format_compact_port_spec(ports),
+                        ));
+                    }
+                }
+            }
+        }
+        self.sync_policy_fw_cached(&desired_fw_policies).await;
+
+        *self.conflicts.lock().await = new_conflicts;
+        {
+            let mut guard = self.policy_store.write().await;
+            if guard.managed.rules != active_managed {
+                guard.managed.rules = active_managed;
+                let _ = guard.save_managed();
+            }
+        }
+
+        if mutated_netsh {
+            let (rows, _, _) = tokio::task::spawn_blocking(show_all_rules)
+                .await
+                .unwrap_or_default();
+            *self.cached_netsh.write().await = rows;
+            let (fw, _, _) = tokio::task::spawn_blocking(gather_firewall_rules)
+                .await
+                .unwrap_or_default();
+            *self.cached_fw.write().await = fw;
+            let win = tokio::task::spawn_blocking(collect_win_net_snapshot)
+                .await
+                .unwrap_or_default();
+            *self.cached_win_net.write().await = win;
+        }
+
+        let _ = app.emit("services-updated", ());
+    }
+
+    async fn sync_policy_fw_cached(&self, desired: &[(String, String)]) {
+        let mut sorted = desired.to_vec();
+        sorted.sort();
+        let sig = sorted
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let mut last = self.last_policy_fw_sig.lock().await;
+        if last.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        let cloned = sorted.clone();
+        if tokio::task::spawn_blocking(move || sync_policy_firewall_rules(&cloned))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
+        {
+            *last = Some(sig);
+        }
+    }
+
+    pub async fn set_service_visibility(
+        &self,
+        app: &AppHandle,
+        distro: String,
+        connect_port: u16,
+        visibility: ServiceVisibility,
+        alias: Option<String>,
+        service_name: Option<String>,
+    ) -> Result<(), String> {
+        let mut refresh_fw = false;
+        let existing_manual_port = {
+            let netsh_rows = self.cached_netsh.read().await;
+            let managed = &self.policy_store.read().await.managed.rules;
+            let managed_set: HashSet<(String, u16)> = managed
+                .iter()
+                .filter(|m| m.transport == RuleTransport::Netsh)
+                .map(|m| (m.listen_addr.clone(), m.listen_port))
+                .collect();
+            netsh_rows.iter().find_map(|(la, lp, _, cp)| {
+                let lp_u16 = lp.parse::<u16>().ok()?;
+                let cp_u16 = cp.parse::<u16>().ok()?;
+                if cp_u16 == connect_port && !managed_set.contains(&(la.clone(), lp_u16)) {
+                    Some((la.clone(), lp_u16))
+                } else {
+                    None
+                }
+            })
+        };
+
+        if visibility == ServiceVisibility::Stopped {
+            if let Some((la, lp)) = existing_manual_port {
+                netsh::delete_rules_batch(&[(la, lp)]).await?;
+                let _ = tokio::task::spawn_blocking(move || close_firewall_ports(&[lp])).await;
+            }
+            let mut guard = self.policy_store.write().await;
+            if let Some(pin) = guard
+                .data
+                .pinned
+                .iter_mut()
+                .find(|p| p.distro.eq_ignore_ascii_case(&distro) && p.connect_port == connect_port)
+            {
+                pin.visibility = ServiceVisibility::Stopped;
+                guard.save_policies()?;
+            }
+        } else {
+            // If user already had a manual rule, update its firewall directly
+            if let Some((_, lp)) = existing_manual_port {
+                let res = if visibility == ServiceVisibility::Lan {
+                    tokio::task::spawn_blocking(move || open_firewall_ports(&[lp])).await
+                } else {
+                    tokio::task::spawn_blocking(move || close_firewall_ports(&[lp])).await
+                };
+                if let Ok(Err(e)) = res {
+                    return Err(e);
+                }
+                refresh_fw = true;
+            } else {
+                // Upsert pinned service preference so reconciler maintains exact user intent
+                let mut guard = self.policy_store.write().await;
+                if let Some(pin) = guard
+                    .data
+                    .pinned
+                    .iter_mut()
+                    .find(|p| p.distro.eq_ignore_ascii_case(&distro) && p.connect_port == connect_port)
+                {
+                    pin.visibility = visibility;
+                } else {
+                    let id = format!(
+                        "{}-{}",
+                        distro.to_lowercase().replace(' ', "_"),
+                        connect_port
+                    );
+                    guard.data.pinned.push(PinnedService {
+                        id,
+                        distro: distro.clone(),
+                        connect_port,
+                        preferred_listen_port: connect_port,
+                        alias: alias.unwrap_or_default(),
+                        service_name: service_name.unwrap_or_else(|| format!("port-{connect_port}")),
+                        visibility,
+                        auto_avoid_conflict: true,
+                    });
+                }
+                guard.save_policies()?;
+            }
+        }
+
+        if refresh_fw {
+            let (fw, _, _) = tokio::task::spawn_blocking(gather_firewall_rules)
+                .await
+                .unwrap_or_default();
+            *self.cached_fw.write().await = fw;
+        }
+
+        self.reconcile(app, true).await;
+        Ok(())
+    }
+
+    pub async fn cleanup_on_exit(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+        self.bridge.stop_all().await;
+
+        let cleanup = {
+            let guard = self.policy_store.read().await;
+            guard.data.settings.cleanup_auto_on_exit
+        };
+        if cleanup {
+            let targets: Vec<(String, u16)> = {
+                let guard = self.policy_store.read().await;
+                guard
+                    .managed
+                    .rules
+                    .iter()
+                    .filter(|m| m.transport == RuleTransport::Netsh)
+                    .map(|m| (m.listen_addr.clone(), m.listen_port))
+                    .collect()
+            };
+            if !targets.is_empty() {
+                let _ = netsh::delete_rules_batch(&targets).await;
+            }
+            let _ = tokio::task::spawn_blocking(|| sync_policy_firewall_rules(&[])).await;
+            let mut guard = self.policy_store.write().await;
+            guard.managed.rules.clear();
+            let _ = guard.save_managed();
+        }
+    }
+
+    pub async fn build_hub_snapshot(&self) -> HubSnapshot {
+        let wsl_scan = self.cached_wsl.read().await.clone();
+        let containers = self.cached_docker.read().await.clone();
+        let win_snap = self.cached_win_net.read().await.clone();
+        let netsh_rows = self.cached_netsh.read().await.clone();
+        let fw_rules = self.cached_fw.read().await.clone();
+        let errors = self.cached_errors.read().await.clone();
+        let debug_log = self.cached_debug_log.read().await.clone();
+        let bridges = self.bridge.active_bridges().await;
+        let pending = self.pending_removals.lock().await.clone();
+        let conflicts = self.conflicts.lock().await.clone();
+
+        let (policies, pinned, settings, managed_rules) = {
+            let guard = self.policy_store.read().await;
+            (
+                guard.data.policies.clone(),
+                guard.data.pinned.clone(),
+                guard.data.settings.clone(),
+                guard.managed.rules.clone(),
+            )
+        };
+
+        let fw_bitmap = FirewallBitmap::from_rules(&fw_rules);
+
+        let managed_by_netsh_key: HashMap<(String, u16), &ManagedRuleRecord> = managed_rules
+            .iter()
+            .filter(|m| m.transport == RuleTransport::Netsh)
+            .map(|m| ((m.listen_addr.clone(), m.listen_port), m))
+            .collect();
+
+        let managed_by_service: HashMap<String, &ManagedRuleRecord> = managed_rules
+            .iter()
+            .map(|m| (managed_key(&m.distro, m.connect_port), m))
+            .collect();
+
+        let live_wsl_ports_set: HashSet<u16> = wsl_scan.sockets.iter().map(|s| s.port).collect();
+        let mut rules: Vec<PortProxyRule> = Vec::with_capacity(netsh_rows.len() + bridges.len());
+
+        for (la, lp, ca, cp) in &netsh_rows {
+            let lp_u16 = lp.parse::<u16>().unwrap_or(0);
+            let cp_u16 = cp.parse::<u16>().unwrap_or(0);
+            let win_state_enum = win_snap.classify_port(la, lp_u16);
+            let (win_state, conflict_pid) = format_win_state(&win_state_enum);
+            let win_open = win_state_enum == WinPortState::Listening;
+            let firewall_open = fw_bitmap.is_open(lp_u16);
+            let wsl_running = live_wsl_ports_set.contains(&cp_u16);
+            let in_excluded_range = win_snap.is_in_excluded_range(lp_u16);
+
+            let docker_matches = find_docker_matches(&containers, cp_u16);
+
+            let managed_rec = managed_by_netsh_key.get(&(la.clone(), lp_u16)).copied();
+            let (source, policy_id, wsl_bind, avoided_from, pending_remove_in_secs) =
+                match managed_rec {
+                    Some(m) => {
+                        let key = managed_key(&m.distro, m.connect_port);
+                        let rem = pending.get(&key).map(|(at, grace)| {
+                            grace.saturating_sub(at.elapsed().as_secs())
+                        });
+                        (
+                            RuleSource::Auto,
+                            Some(m.policy_id.clone()),
+                            match m.wsl_bind {
+                                WslBindScope::Any => "any",
+                                WslBindScope::Loopback => "loopback",
+                            }
+                            .to_string(),
+                            m.avoided_from,
+                            rem,
+                        )
+                    }
+                    None => (RuleSource::Manual, None, "any".to_string(), None, None),
+                };
+
+            rules.push(PortProxyRule {
+                listen_addr: la.clone(),
+                listen_port: lp.clone(),
+                connect_addr: ca.clone(),
+                connect_port: cp.clone(),
+                win_open,
+                firewall_open,
+                wsl_running,
+                docker_matches,
+                source,
+                policy_id,
+                transport: RuleTransport::Netsh,
+                wsl_bind,
+                win_state: win_state.to_string(),
+                conflict_pid,
+                in_excluded_range,
+                avoided_from,
+                pending_remove_in_secs,
+            });
+        }
+
+        for b in &bridges {
+            let managed_rec = managed_rules.iter().find(|m| {
+                m.transport == RuleTransport::LoopbackBridge && m.listen_port == b.listen_port
+            });
+            let (policy_id, avoided_from, pending_remove_in_secs) = match managed_rec {
+                Some(m) => {
+                    let key = managed_key(&m.distro, m.connect_port);
+                    let rem = pending
+                        .get(&key)
+                        .map(|(at, grace)| grace.saturating_sub(at.elapsed().as_secs()));
+                    (Some(m.policy_id.clone()), m.avoided_from, rem)
+                }
+                None => (None, None, None),
+            };
+            rules.push(PortProxyRule {
+                listen_addr: b.bound_ips.first().cloned().unwrap_or_else(|| "LAN".into()),
+                listen_port: b.listen_port.to_string(),
+                connect_addr: "127.0.0.1".to_string(),
+                connect_port: b.target_port.to_string(),
+                win_open: true,
+                firewall_open: fw_bitmap.is_open(b.listen_port),
+                wsl_running: live_wsl_ports_set.contains(&b.target_port),
+                docker_matches: find_docker_matches(&containers, b.target_port),
+                source: RuleSource::Auto,
+                policy_id,
+                transport: RuleTransport::LoopbackBridge,
+                wsl_bind: "loopback".to_string(),
+                win_state: "listening".to_string(),
+                conflict_pid: None,
+                in_excluded_range: win_snap.is_in_excluded_range(b.listen_port),
+                avoided_from,
+                pending_remove_in_secs,
+            });
+        }
+
+        let mut services: Vec<DiscoveredService> = Vec::new();
+        let mut seen_service_keys = HashSet::new();
+
+        for sock in &wsl_scan.sockets {
+            let key = managed_key(&sock.distro, sock.port);
+            seen_service_keys.insert(key.clone());
+
+            let dm = find_docker_matches(&containers, sock.port);
+            let docker_container = dm.first().map(|d| d.name.clone());
+            let docker_project = dm.iter().find_map(|d| d.compose_project.clone());
+
+            let pin = pinned.iter().find(|p| {
+                p.distro.eq_ignore_ascii_case(&sock.distro) && p.connect_port == sock.port
+            });
+
+            let managed_rec = managed_by_service.get(&key).copied();
+            let manual_rule = netsh_rows.iter().find(|(la, lp, _, cp)| {
+                let lp_u16 = lp.parse::<u16>().unwrap_or(0);
+                let cp_u16 = cp.parse::<u16>().unwrap_or(0);
+                cp_u16 == sock.port && !managed_by_netsh_key.contains_key(&(la.clone(), lp_u16))
+            });
+
+            let service_name = pin
+                .filter(|p| !p.alias.trim().is_empty())
+                .map(|p| p.alias.clone())
+                .or_else(|| docker_container.clone())
+                .or_else(|| sock.process_name.clone())
+                .unwrap_or_else(|| format!("port-{}", sock.port));
+
+            let (listen_addr, listen_port, source, policy_id, transport, avoided_from) =
+                if let Some(m) = managed_rec {
+                    (
+                        m.listen_addr.clone(),
+                        Some(m.listen_port),
+                        RuleSource::Auto,
+                        Some(m.policy_id.clone()),
+                        Some(m.transport),
+                        m.avoided_from,
+                    )
+                } else if let Some((la, lp, _, _)) = manual_rule {
+                    (
+                        la.clone(),
+                        lp.parse::<u16>().ok(),
+                        RuleSource::Manual,
+                        None,
+                        Some(RuleTransport::Netsh),
+                        None,
+                    )
+                } else {
+                    ("0.0.0.0".to_string(), None, RuleSource::Auto, None, None, None)
+                };
+
+            let policy_name = policy_id.as_ref().and_then(|pid| {
+                policies
+                    .iter()
+                    .find(|p| &p.id == pid)
+                    .map(|p| p.name.clone())
+            });
+
+            let localhost_fwd = win_snap.is_localhost_forwarded(sock.port);
+            let visibility = if let Some(lp) = listen_port {
+                if transport == Some(RuleTransport::LoopbackBridge) || fw_bitmap.is_open(lp) {
+                    ServiceVisibility::Lan
+                } else {
+                    ServiceVisibility::Local
+                }
+            } else if sock.bind_scope == WslBindScope::Loopback && localhost_fwd {
+                if let Some(p) = pin {
+                    if p.visibility == ServiceVisibility::Stopped {
+                        ServiceVisibility::Stopped
+                    } else {
+                        ServiceVisibility::Local
+                    }
+                } else {
+                    ServiceVisibility::Local
+                }
+            } else {
+                ServiceVisibility::Stopped
+            };
+
+            let (win_state, conflict_pid, in_excluded_range) = if let Some(c) = conflicts.get(&key) {
+                (
+                    if c.pid.is_some() {
+                        "port_conflict".to_string()
+                    } else {
+                        "closed".to_string()
+                    },
+                    c.pid,
+                    c.excluded,
+                )
+            } else if let Some(lp) = listen_port {
+                if transport == Some(RuleTransport::LoopbackBridge) {
+                    ("listening".to_string(), None, false)
+                } else {
+                    let st = win_snap.classify_port(&listen_addr, lp);
+                    let (s, pid) = format_win_state(&st);
+                    (s.to_string(), pid, win_snap.is_in_excluded_range(lp))
+                }
+            } else {
+                (
+                    if sock.bind_scope == WslBindScope::Loopback && localhost_fwd {
+                        "listening".to_string()
+                    } else {
+                        "closed".to_string()
+                    },
+                    None,
+                    win_snap.is_in_excluded_range(sock.port),
+                )
+            };
+
+            let pending_remove_in_secs = pending
+                .get(&key)
+                .map(|(at, grace)| grace.saturating_sub(at.elapsed().as_secs()));
+
+            services.push(DiscoveredService {
+                id: key,
+                distro: sock.distro.clone(),
+                service_name,
+                alias: pin.map(|p| p.alias.clone()).filter(|s| !s.is_empty()),
+                process_name: sock.process_name.clone(),
+                docker_container,
+                docker_project,
+                connect_addr: sock.wsl_ip.clone(),
+                connect_port: sock.port,
+                listen_addr,
+                listen_port,
+                wsl_bind: match sock.bind_scope {
+                    WslBindScope::Any => "any".to_string(),
+                    WslBindScope::Loopback => "loopback".to_string(),
+                },
+                wsl_live: true,
+                visibility,
+                source,
+                policy_id,
+                policy_name,
+                transport,
+                win_state,
+                conflict_pid,
+                in_excluded_range,
+                avoided_from,
+                pinned: pin.is_some(),
+                pinned_id: pin.map(|p| p.id.clone()),
+                pending_remove_in_secs,
+                localhost_forwarded: localhost_fwd,
+            });
+        }
+
+        // Add pinned offline placeholders
+        for pin in &pinned {
+            let key = managed_key(&pin.distro, pin.connect_port);
+            if seen_service_keys.contains(&key) {
+                continue;
+            }
+            services.push(DiscoveredService {
+                id: key,
+                distro: pin.distro.clone(),
+                service_name: if pin.alias.trim().is_empty() {
+                    pin.service_name.clone()
+                } else {
+                    pin.alias.clone()
+                },
+                alias: if pin.alias.trim().is_empty() {
+                    None
+                } else {
+                    Some(pin.alias.clone())
+                },
+                process_name: None,
+                docker_container: None,
+                docker_project: None,
+                connect_addr: String::new(),
+                connect_port: pin.connect_port,
+                listen_addr: "0.0.0.0".to_string(),
+                listen_port: Some(pin.preferred_listen_port),
+                wsl_bind: "any".to_string(),
+                wsl_live: false,
+                visibility: pin.visibility,
+                source: RuleSource::Manual,
+                policy_id: None,
+                policy_name: None,
+                transport: None,
+                win_state: "closed".to_string(),
+                conflict_pid: None,
+                in_excluded_range: false,
+                avoided_from: None,
+                pinned: true,
+                pinned_id: Some(pin.id.clone()),
+                pending_remove_in_secs: None,
+                localhost_forwarded: false,
+            });
+        }
+
+        let watcher_status = if settings.auto_forward_paused || settings.emergency_stop {
+            WatcherStatus::Paused
+        } else if wsl_scan.distros.iter().any(|d| d.running) {
+            WatcherStatus::Running
+        } else {
+            WatcherStatus::Sleeping
+        };
+
+        let mut wsl_ports: Vec<u16> = live_wsl_ports_set.into_iter().collect();
+        wsl_ports.sort_unstable();
+
+        HubSnapshot {
+            services,
+            rules,
+            policies,
+            pinned,
+            distros: wsl_scan.distros,
+            docker_containers: containers,
+            settings,
+            watcher_status,
+            lan_ips: win_snap.lan_ips,
+            excluded_ranges: win_snap.excluded_ranges,
+            wsl_ports,
+            errors,
+            debug_log,
+        }
+    }
+}
+
+fn find_docker_matches(containers: &[DockerContainer], port: u16) -> Vec<DockerMatch> {
+    containers
+        .iter()
+        .flat_map(|c| {
+            c.ports.iter().filter_map(|p| {
+                if p.host_port == port || p.container_port == Some(port) {
+                    Some(DockerMatch {
+                        name: c.name.clone(),
+                        host_port: p.host_port,
+                        container_port: p.container_port,
+                        proto: p.proto.clone(),
+                        compose_project: c.compose_project.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+        })
+        .collect()
+}

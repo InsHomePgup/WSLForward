@@ -1,8 +1,16 @@
+export type ServiceVisibility = 'stopped' | 'local' | 'lan'
+export type PolicyMatchType = 'port_range' | 'process' | 'docker_project' | 'distro'
+export type RuleSource = 'manual' | 'auto'
+export type RuleTransport = 'netsh' | 'loopback_bridge'
+export type WinPortState = 'listening' | 'port_conflict' | 'closed'
+export type WatcherStatus = 'running' | 'sleeping' | 'paused'
+
 export interface DockerMatch {
   name: string
   host_port: number
   container_port: number | null
   proto: string
+  compose_project: string | null
 }
 
 export interface PortProxyRule {
@@ -14,6 +22,15 @@ export interface PortProxyRule {
   firewall_open: boolean
   wsl_running: boolean
   docker_matches: DockerMatch[]
+  source: RuleSource
+  policy_id: string | null
+  transport: RuleTransport
+  wsl_bind: string
+  win_state: WinPortState
+  conflict_pid: number | null
+  in_excluded_range: boolean
+  avoided_from: number | null
+  pending_remove_in_secs: number | null
 }
 
 export interface DockerPort {
@@ -26,13 +43,117 @@ export interface DockerPort {
 export interface DockerContainer {
   id: string
   name: string
+  compose_project: string | null
   ports: DockerPort[]
 }
 
-export interface AllData {
+export interface WslDistroInfo {
+  name: string
+  ip: string | null
+  running: boolean
+  port_count: number
+}
+
+export interface DiscoveredService {
+  id: string
+  distro: string
+  service_name: string
+  alias: string | null
+  process_name: string | null
+  docker_container: string | null
+  docker_project: string | null
+  connect_addr: string
+  connect_port: number
+  listen_addr: string
+  listen_port: number | null
+  wsl_bind: string
+  wsl_live: boolean
+  visibility: ServiceVisibility
+  source: RuleSource
+  policy_id: string | null
+  policy_name: string | null
+  transport: RuleTransport | null
+  win_state: WinPortState
+  conflict_pid: number | null
+  in_excluded_range: boolean
+  avoided_from: number | null
+  pinned: boolean
+  pinned_id: string | null
+  pending_remove_in_secs: number | null
+  localhost_forwarded: boolean
+}
+
+export interface AutoForwardPolicy {
+  id: string
+  name: string
+  enabled: boolean
+  match_type: PolicyMatchType
+  ports: string
+  process_patterns: string[]
+  docker_projects: string[]
+  distros: string[]
+  exclude_ports: number[]
+  visibility: ServiceVisibility
+  include_loopback: boolean
+  grace_period_secs: number
+  auto_avoid_conflict: boolean
+}
+
+export interface PinnedService {
+  id: string
+  distro: string
+  connect_port: number
+  preferred_listen_port: number
+  alias: string
+  service_name: string
+  visibility: ServiceVisibility
+  auto_avoid_conflict: boolean
+}
+
+export interface AppSettings {
+  auto_forward_paused: boolean
+  emergency_stop: boolean
+  minimize_to_tray: boolean
+  cleanup_auto_on_exit: boolean
+}
+
+export interface BatchRuleSpec {
+  listen_addr: string
+  listen_port: number
+  connect_addr: string
+  connect_port: number
+}
+
+export interface DeleteRuleTarget {
+  listen_addr: string
+  listen_port: number
+}
+
+export interface BatchPreview {
+  count: number
+  pairs: [number, number][]
+  existing_conflicts: number[]
+  occupied_ports: [number, number][]
+  excluded_ports: number[]
+}
+
+export interface BatchSummary {
+  succeeded: number
+  failed: string[]
+}
+
+export interface HubSnapshot {
+  services: DiscoveredService[]
   rules: PortProxyRule[]
-  wsl_ports: number[]
+  policies: AutoForwardPolicy[]
+  pinned: PinnedService[]
+  distros: WslDistroInfo[]
   docker_containers: DockerContainer[]
+  settings: AppSettings
+  watcher_status: WatcherStatus
+  lan_ips: string[]
+  excluded_ranges: [number, number][]
+  wsl_ports: number[]
   errors: string[]
   debug_log: string[]
 }
@@ -54,7 +175,7 @@ export interface SyncSummary {
   failed: string[]
 }
 
-export type NavTab = 'rules' | 'wsl' | 'docker' | 'console'
+export type NavTab = 'services' | 'policies' | 'rules' | 'docker' | 'console'
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error'
 

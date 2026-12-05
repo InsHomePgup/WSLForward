@@ -39,7 +39,10 @@ const filteredContainers = computed(() => {
   if (!q)
     return store.dockerContainers.value
   return store.dockerContainers.value.filter(
-    c => c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
+    c =>
+      c.name.toLowerCase().includes(q)
+      || c.id.toLowerCase().includes(q)
+      || (c.compose_project ?? '').toLowerCase().includes(q),
   )
 })
 
@@ -167,10 +170,16 @@ const sortedPorts = computed(() => {
       <div v-if="selectedContainer" class="m3-card flex flex-1 flex-col min-w-0 overflow-hidden">
         <div class="px-4 py-3 border-b border-md-outline-variant/50 flex shrink-0 flex-wrap gap-2 items-center justify-between">
           <div>
-            <div class="flex gap-2 items-center">
-              <h2 class="text-[15px] text-md-on-surface font-semibold m-0">
+            <div class="flex gap-1.5 items-center">
+              <span class="text-[15px] text-md-on-surface font-semibold m-0">
                 {{ selectedContainer.name }}
-              </h2>
+              </span>
+              <span
+                v-if="selectedContainer.compose_project"
+                class="text-[10px] text-md-on-tertiary-container font-semibold px-2 py-0.5 rounded-full bg-md-tertiary-container"
+              >
+                {{ selectedContainer.compose_project }}
+              </span>
               <span class="text-[10px] text-md-on-surface-variant font-mono px-2 py-0.5 rounded-full bg-md-surface-container">
                 {{ selectedContainer.id.slice(0, 12) }}
               </span>

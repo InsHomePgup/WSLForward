@@ -1,14 +1,26 @@
 import type {
-  AllData,
+  AppSettings,
+  AutoForwardPolicy,
+  BatchPreview,
+  BatchRuleSpec,
+  BatchSummary,
   ConsoleEntry,
+  DeleteRuleTarget,
+  DiscoveredService,
   DockerContainer,
+  HubSnapshot,
   NavTab,
+  PinnedService,
   PortProxyRule,
+  ServiceVisibility,
   SyncRuleTarget,
   SyncSummary,
+  WatcherStatus,
+  WslDistroInfo,
 } from '../types'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { computed, ref } from 'vue'
 import { formatMsg, useI18n } from '../i18n'
 import { useToast } from './useToast'
@@ -17,9 +29,22 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+const services = ref<DiscoveredService[]>([])
 const rules = ref<PortProxyRule[]>([])
-const wslPorts = ref<number[]>([])
+const policies = ref<AutoForwardPolicy[]>([])
+const pinned = ref<PinnedService[]>([])
+const distros = ref<WslDistroInfo[]>([])
 const dockerContainers = ref<DockerContainer[]>([])
+const settings = ref<AppSettings>({
+  auto_forward_paused: false,
+  emergency_stop: false,
+  minimize_to_tray: true,
+  cleanup_auto_on_exit: false,
+})
+const watcherStatus = ref<WatcherStatus>('sleeping')
+const lanIps = ref<string[]>([])
+const excludedRanges = ref<[number, number][]>([])
+const wslPorts = ref<number[]>([])
 const dataErrors = ref<string[]>([])
 const debugLog = ref<string[]>([])
 
@@ -29,10 +54,11 @@ const lastUpdated = ref('')
 const consoleLogs = ref<ConsoleEntry[]>([])
 const busyKeys = ref<Set<string>>(new Set())
 
-const activeNav = ref<NavTab>('rules')
+const activeNav = ref<NavTab>('services')
 const rulesSearchQuery = ref('')
 
 let unlistenPortProxy: (() => void) | null = null
+let unlistenServices: (() => void) | null = null
 let initialized = false
 
 export function useForwardStore() {
@@ -76,7 +102,7 @@ export function useForwardStore() {
     const ip = wslIp.value.trim()
     if (!ip)
       return []
-    return rules.value.filter(r => r.connect_addr !== ip)
+    return rules.value.filter(r => r.transport === 'netsh' && r.connect_addr !== ip)
   })
 
   const forwardedConnectPorts = computed(() => {
@@ -90,6 +116,28 @@ export function useForwardStore() {
   })
 
   const errorCount = computed(() => consoleLogs.value.filter(l => l.level === 'error').length)
+
+  function applySnapshot(data: HubSnapshot) {
+    services.value = data.services
+    rules.value = data.rules
+    policies.value = data.policies
+    pinned.value = data.pinned
+    distros.value = data.distros
+    dockerContainers.value = data.docker_containers
+    settings.value = data.settings
+    watcherStatus.value = data.watcher_status
+    lanIps.value = data.lan_ips
+    excludedRanges.value = data.excluded_ranges
+    wslPorts.value = data.wsl_ports
+    dataErrors.value = data.errors
+    debugLog.value = data.debug_log
+
+    const detectedIp = data.distros.find(d => d.running && d.ip)?.ip
+    if (detectedIp)
+      wslIp.value = detectedIp
+
+    lastUpdated.value = new Date().toLocaleTimeString()
+  }
 
   async function detectIp(notify = false) {
     await withBusy('detectIp', async () => {
@@ -112,25 +160,22 @@ export function useForwardStore() {
     })
   }
 
-  async function refresh(notify = false) {
+  async function refresh(notify = false, refreshSources = true) {
     await withBusy('refresh', async () => {
       if (!isTauriRuntime()) {
         lastUpdated.value = new Date().toLocaleTimeString()
         return
       }
       try {
-        const data = await invoke<AllData>('get_all_data')
-        rules.value = data.rules
-        wslPorts.value = data.wsl_ports
-        dockerContainers.value = data.docker_containers
-        dataErrors.value = data.errors
-        debugLog.value = data.debug_log
+        const data = await invoke<HubSnapshot>('get_hub_snapshot', { refreshSources })
+        applySnapshot(data)
         for (const err of data.errors)
           clog(err, 'error')
-        for (const line of data.debug_log)
-          clog(line)
-        clog(`Refresh OK — ${data.rules.length} rules, ${data.wsl_ports.length} WSL ports, ${data.docker_containers.length} containers`)
-        lastUpdated.value = new Date().toLocaleTimeString()
+        if (refreshSources) {
+          for (const line of data.debug_log)
+            clog(line)
+          clog(`Refresh OK — ${data.services.length} services, ${data.rules.length} rules`)
+        }
         if (notify)
           showToast(t.value.toastRefreshed, 'success')
       }
@@ -142,65 +187,122 @@ export function useForwardStore() {
     })
   }
 
-  async function addRule(payload: {
-    listenAddr: string
-    listenPort: string
-    connectAddr: string
-    connectPort: string
-    allowLan?: boolean
+  async function setServiceVisibility(svc: DiscoveredService, visibility: ServiceVisibility) {
+    await withBusy(`vis:${svc.id}`, async () => {
+      clog(`Setting ${svc.service_name} (${svc.distro}:${svc.connect_port}) → ${visibility}`)
+      try {
+        await invoke('set_service_visibility', {
+          distro: svc.distro,
+          connectPort: svc.connect_port,
+          visibility,
+          alias: svc.alias,
+          serviceName: svc.service_name,
+        })
+        await refresh(false, false)
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Visibility update failed: ${msg}`, 'error')
+        showToast(msg, 'error')
+      }
+    })
+  }
+
+  async function togglePin(svc: DiscoveredService) {
+    await withBusy(`pin:${svc.id}`, async () => {
+      try {
+        await invoke<boolean>('toggle_pin_service', {
+          distro: svc.distro,
+          connectPort: svc.connect_port,
+          preferredListenPort: svc.listen_port ?? svc.connect_port,
+          serviceName: svc.service_name,
+          alias: svc.alias,
+          visibility: svc.visibility,
+        })
+        await refresh(false, false)
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Pin toggle failed: ${msg}`, 'error')
+        showToast(msg, 'error')
+      }
+    })
+  }
+
+  async function updatePinnedAlias(id: string, alias: string) {
+    try {
+      await invoke('update_pinned_alias', { id, alias })
+      await refresh(false, false)
+    }
+    catch (e) {
+      showToast(String(e), 'error')
+    }
+  }
+
+  async function promoteAutoToManual(listenAddr: string, listenPort: number) {
+    await withBusy(`promote:${listenAddr}:${listenPort}`, async () => {
+      try {
+        await invoke('promote_auto_to_manual', { listenAddr, listenPort })
+        showToast(t.value.promotedToManual, 'success')
+        await refresh(false, false)
+      }
+      catch (e) {
+        showToast(String(e), 'error')
+      }
+    })
+  }
+
+  async function previewBatchRules(listenAddr: string, listenSpec: string, connectSpec: string): Promise<BatchPreview | null> {
+    if (!isTauriRuntime())
+      return null
+    try {
+      return await invoke<BatchPreview>('preview_batch_rules', {
+        listenAddr,
+        listenSpec,
+        connectSpec,
+      })
+    }
+    catch {
+      return null
+    }
+  }
+
+  async function addRulesBatch(payload: {
+    rules: BatchRuleSpec[]
+    allowLan: boolean
+    conflictMode: 'overwrite' | 'skip' | 'avoid'
   }): Promise<string | null> {
-    const la = payload.listenAddr.trim()
-    const lp = payload.listenPort.trim()
-    const ca = payload.connectAddr.trim()
-    const cp = payload.connectPort.trim()
-
-    const missing: string[] = []
-    if (!la)
-      missing.push(t.value.fieldListenAddr)
-    if (!lp)
-      missing.push(t.value.fieldListenPort)
-    if (!ca)
-      missing.push(t.value.fieldConnectAddr)
-    if (!cp)
-      missing.push(t.value.fieldConnectPort)
-
-    if (missing.length > 0) {
-      const msg = `${t.value.missing}: ${missing.join(', ')}`
-      clog(`Add rule validation failed: ${msg}`, 'warn')
-      return msg
-    }
-
-    const lpNum = Number(lp)
-    const cpNum = Number(cp)
-    if (!Number.isInteger(lpNum) || !Number.isInteger(cpNum) || lpNum < 1 || lpNum > 65535 || cpNum < 1 || cpNum > 65535) {
-      clog(`Add rule validation failed: ${t.value.portRangeError}`, 'warn')
-      return t.value.portRangeError
-    }
-
     let errResult: string | null = null
     await withBusy('addRule', async () => {
-      clog(`Adding rule: ${la}:${lp} → ${ca}:${cp}`)
+      clog(`Adding ${payload.rules.length} rule(s) (LAN=${payload.allowLan}, mode=${payload.conflictMode})`)
       try {
-        await invoke('add_rule', { la, lp, ca, cp })
-        clog('Rule added successfully')
-        if (payload.allowLan) {
-          clog(`Opening LAN access for port ${lp}`)
-          try {
-            await invoke('add_firewall_rule', { port: lp })
-            clog(`LAN access opened for port ${lp}`)
-          }
-          catch (fwErr) {
-            const fwMsg = String(fwErr)
-            clog(`Firewall rule failed: ${fwMsg}`, 'warn')
-            showToast(`${t.value.firewallFailed}: ${fwMsg}`, 'warning')
-          }
+        const summary = await invoke<BatchSummary>('add_rules_batch', {
+          rules: payload.rules,
+          allowLan: payload.allowLan,
+          conflictMode: payload.conflictMode,
+        })
+        if (summary.failed.length > 0) {
+          for (const f of summary.failed)
+            clog(`Batch add failed: ${f}`, 'error')
+          showToast(formatMsg(t.value.toastBatchAdded, { ok: summary.succeeded, fail: summary.failed.length }), 'warning')
         }
-        showToast(formatMsg(t.value.toastRuleAdded, { la, lp, ca, cp }), 'success')
-        await refresh()
+        else if (payload.rules.length === 1) {
+          const r = payload.rules[0]
+          showToast(formatMsg(t.value.toastRuleAdded, {
+            la: r.listen_addr,
+            lp: r.listen_port,
+            ca: r.connect_addr,
+            cp: r.connect_port,
+          }), 'success')
+        }
+        else {
+          showToast(formatMsg(t.value.toastBatchAdded, { ok: summary.succeeded, fail: 0 }), 'success')
+        }
+        await refresh(false, false)
       }
       catch (e) {
         errResult = String(e)
-        clog(`Add rule failed: ${errResult}`, 'error')
+        clog(`Add rules failed: ${errResult}`, 'error')
         showToast(`${t.value.addFailed}: ${errResult}`, 'error')
       }
     })
@@ -213,9 +315,8 @@ export function useForwardStore() {
       clog(`Deleting rule: ${rule.listen_addr}:${rule.listen_port}`)
       try {
         await invoke('delete_rule', { la: rule.listen_addr, lp: rule.listen_port })
-        clog(`Deleted: ${rule.listen_addr}:${rule.listen_port}`)
         showToast(formatMsg(t.value.toastRuleDeleted, { la: rule.listen_addr, lp: rule.listen_port }), 'success')
-        await refresh()
+        await refresh(false, false)
       }
       catch (e) {
         const msg = String(e)
@@ -229,45 +330,95 @@ export function useForwardStore() {
     if (targetRules.length === 0)
       return
     await withBusy('deleteSelected', async () => {
-      let okCount = 0
-      for (const rule of targetRules) {
-        clog(`Deleting rule: ${rule.listen_addr}:${rule.listen_port}`)
-        try {
-          await invoke('delete_rule', { la: rule.listen_addr, lp: rule.listen_port })
-          clog(`Deleted: ${rule.listen_addr}:${rule.listen_port}`)
-          okCount++
+      const targets: DeleteRuleTarget[] = targetRules
+        .filter(r => r.transport === 'netsh')
+        .map(r => ({
+          listen_addr: r.listen_addr,
+          listen_port: Number(r.listen_port),
+        }))
+      if (targets.length === 0)
+        return
+      clog(`Batch deleting ${targets.length} rule(s)…`)
+      try {
+        const summary = await invoke<BatchSummary>('delete_rules_batch', {
+          targets,
+          closeFirewall: true,
+        })
+        if (summary.succeeded > 0)
+          showToast(formatMsg(t.value.toastRulesDeleted, { n: summary.succeeded }), 'success')
+        if (summary.failed.length > 0) {
+          for (const f of summary.failed)
+            clog(`Delete failed: ${f}`, 'error')
         }
-        catch (e) {
-          const msg = String(e)
-          clog(`Delete failed: ${msg}`, 'error')
-          showToast(`${t.value.deleteFailed}: ${msg}`, 'error')
-        }
+        await refresh(false, false)
       }
-      if (okCount > 0)
-        showToast(formatMsg(t.value.toastRulesDeleted, { n: okCount }), 'success')
-      await refresh()
+      catch (e) {
+        const msg = String(e)
+        clog(`Delete batch failed: ${msg}`, 'error')
+        showToast(`${t.value.deleteFailed}: ${msg}`, 'error')
+      }
+    })
+  }
+
+  async function toggleFirewall(rule: PortProxyRule) {
+    const opening = !rule.firewall_open
+    const port = Number(rule.listen_port)
+    await withBusy(`firewall:${rule.listen_port}`, async () => {
+      clog(`${opening ? 'Opening' : 'Closing'} LAN access for port ${port}`)
+      try {
+        await invoke('toggle_firewall_batch', {
+          ports: [port],
+          open: opening,
+        })
+        showToast(
+          formatMsg(opening ? t.value.toastLanOpened : t.value.toastLanClosed, { port }),
+          'success',
+        )
+        await refresh(false, false)
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Firewall toggle failed: ${msg}`, 'error')
+        showToast(`${t.value.firewallFailed}: ${msg}`, 'error')
+      }
+    })
+  }
+
+  async function toggleFirewallBatch(ports: number[], open: boolean, busyKey = 'firewallBatch') {
+    if (ports.length === 0)
+      return
+    await withBusy(busyKey, async () => {
+      clog(`${open ? 'Opening' : 'Closing'} LAN access for ${ports.length} port(s)`)
+      try {
+        await invoke('toggle_firewall_batch', { ports, open })
+        const label = ports.length === 1
+          ? String(ports[0])
+          : `${ports.length}×`
+        showToast(formatMsg(open ? t.value.toastLanOpened : t.value.toastLanClosed, { port: label }), 'success')
+        await refresh(false, false)
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Firewall batch toggle failed: ${msg}`, 'error')
+        showToast(`${t.value.firewallFailed}: ${msg}`, 'error')
+      }
     })
   }
 
   async function forwardPort(port: number) {
     const ip = wslIp.value.trim()
     if (!ip) {
-      clog('Forward failed: WSL IP not set', 'warn')
       showToast(t.value.wslIpNotSet, 'warning')
       return
     }
     await withBusy(`forward:${port}`, async () => {
-      clog(`Forwarding port ${port} → ${ip}:${port}`)
       try {
         await invoke('forward_port', { hostPort: port, wslIp: ip })
-        clog(`Port ${port} forwarded`)
         showToast(formatMsg(t.value.toastPortForwarded, { port, ip }), 'success')
-        await refresh()
+        await refresh(false, false)
       }
       catch (e) {
-        const msg = String(e)
-        clog(`Forward port ${port} failed: ${msg}`, 'error')
-        showToast(`${t.value.forwardFailed}: ${msg}`, 'error')
+        showToast(`${t.value.forwardFailed}: ${String(e)}`, 'error')
       }
     })
   }
@@ -275,49 +426,37 @@ export function useForwardStore() {
   async function forwardAllPorts(container: DockerContainer) {
     const ip = wslIp.value.trim()
     if (!ip) {
-      clog('Forward all failed: WSL IP not set', 'warn')
       showToast(t.value.wslIpNotSet, 'warning')
       return
     }
+    const specs: BatchRuleSpec[] = []
+    const seen = new Set<number>()
+    for (const p of container.ports) {
+      if (forwardedConnectPorts.value.has(p.host_port) || seen.has(p.host_port))
+        continue
+      seen.add(p.host_port)
+      specs.push({
+        listen_addr: '0.0.0.0',
+        listen_port: p.host_port,
+        connect_addr: ip,
+        connect_port: p.host_port,
+      })
+    }
+    if (specs.length === 0)
+      return
     await withBusy(`forwardAll:${container.id}`, async () => {
-      let count = 0
-      for (const p of container.ports) {
-        if (forwardedConnectPorts.value.has(p.host_port))
-          continue
-        clog(`Forwarding port ${p.host_port} → ${ip}:${p.host_port}`)
-        try {
-          await invoke('forward_port', { hostPort: p.host_port, wslIp: ip })
-          count++
-        }
-        catch (e) {
-          const msg = String(e)
-          clog(`Forward port ${p.host_port} failed: ${msg}`, 'error')
-          showToast(`${t.value.forwardFailed}: ${msg}`, 'error')
-        }
-      }
-      if (count > 0)
-        showToast(formatMsg(t.value.toastPortForwarded, { port: `${count}×`, ip }), 'success')
-      await refresh()
-    })
-  }
-
-  async function toggleFirewall(rule: PortProxyRule) {
-    const opening = !rule.firewall_open
-    await withBusy(`firewall:${rule.listen_port}`, async () => {
-      clog(`${opening ? 'Opening' : 'Closing'} LAN access for port ${rule.listen_port}`)
       try {
-        await invoke(opening ? 'add_firewall_rule' : 'remove_firewall_rule', { port: rule.listen_port })
-        clog(`LAN access ${opening ? 'opened' : 'closed'} for port ${rule.listen_port}`)
-        showToast(
-          formatMsg(opening ? t.value.toastLanOpened : t.value.toastLanClosed, { port: rule.listen_port }),
-          'success',
-        )
-        await refresh()
+        const summary = await invoke<BatchSummary>('add_rules_batch', {
+          rules: specs,
+          allowLan: false,
+          conflictMode: 'skip',
+        })
+        if (summary.succeeded > 0)
+          showToast(formatMsg(t.value.toastPortForwarded, { port: `${summary.succeeded}×`, ip }), 'success')
+        await refresh(false, false)
       }
       catch (e) {
-        const msg = String(e)
-        clog(`Firewall toggle failed: ${msg}`, 'error')
-        showToast(`${t.value.firewallFailed}: ${msg}`, 'error')
+        showToast(`${t.value.forwardFailed}: ${String(e)}`, 'error')
       }
     })
   }
@@ -328,7 +467,7 @@ export function useForwardStore() {
       showToast(t.value.wslIpNotSet, 'warning')
       return
     }
-    const list = targetRules ?? outdatedRules.value
+    const list = (targetRules ?? outdatedRules.value).filter(r => r.transport === 'netsh')
     if (list.length === 0)
       return
 
@@ -346,37 +485,126 @@ export function useForwardStore() {
       try {
         const summary = await invoke<SyncSummary>('sync_rules_wsl_ip', { rules: targets, newIp: ip })
         if (summary.failed.length > 0) {
-          for (const err of summary.failed)
-            clog(`Sync failed: ${err}`, 'error')
-          showToast(
-            formatMsg(t.value.toastSyncPartial, { ok: summary.updated, fail: summary.failed.length }),
-            'warning',
-          )
+          showToast(formatMsg(t.value.toastSyncPartial, { ok: summary.updated, fail: summary.failed.length }), 'warning')
         }
         else {
-          clog(`Synced ${summary.updated} rule(s) to ${ip}`)
           showToast(formatMsg(t.value.toastSynced, { n: summary.updated, ip }), 'success')
         }
-        await refresh()
+        await refresh(false, false)
       }
       catch (e) {
-        const msg = String(e)
-        clog(`Sync failed: ${msg}`, 'error')
-        showToast(msg, 'error')
+        showToast(String(e), 'error')
       }
     })
   }
 
+  async function savePolicy(policy: AutoForwardPolicy): Promise<string | null> {
+    let errResult: string | null = null
+    await withBusy('savePolicy', async () => {
+      try {
+        await invoke('save_policy', { policy })
+        showToast(formatMsg(t.value.policySaved, { name: policy.name }), 'success')
+        await refresh(false, false)
+      }
+      catch (e) {
+        errResult = String(e)
+        showToast(errResult, 'error')
+      }
+    })
+    return errResult
+  }
+
+  async function togglePolicy(policy: AutoForwardPolicy) {
+    await savePolicy({ ...policy, enabled: !policy.enabled })
+  }
+
+  async function deletePolicy(id: string, cleanupRules: boolean) {
+    await withBusy(`delPolicy:${id}`, async () => {
+      try {
+        await invoke('delete_policy', { id, cleanupRules })
+        showToast(t.value.policyDeleted, 'success')
+        await refresh(false, false)
+      }
+      catch (e) {
+        showToast(String(e), 'error')
+      }
+    })
+  }
+
+  async function updateSettings(next: AppSettings) {
+    await withBusy('updateSettings', async () => {
+      try {
+        await invoke('update_settings', { settings: next })
+        await refresh(false, false)
+      }
+      catch (e) {
+        showToast(String(e), 'error')
+      }
+    })
+  }
+
+  async function toggleAutoPaused() {
+    await updateSettings({
+      ...settings.value,
+      auto_forward_paused: !settings.value.auto_forward_paused,
+    })
+  }
+
+  async function toggleEmergencyStop() {
+    await updateSettings({
+      ...settings.value,
+      emergency_stop: !settings.value.emergency_stop,
+    })
+  }
+
+  function serviceUrl(svc: DiscoveredService): string | null {
+    const port = svc.listen_port ?? svc.connect_port
+    if (!port)
+      return null
+    if (svc.visibility === 'lan' && lanIps.value.length > 0)
+      return `http://${lanIps.value[0]}:${port}`
+    return `http://localhost:${port}`
+  }
+
+  async function openServiceUrl(svc: DiscoveredService) {
+    const url = serviceUrl(svc)
+    if (!url)
+      return
+    if (isTauriRuntime()) {
+      try {
+        await openUrl(url)
+      }
+      catch {
+        window.open(url, '_blank')
+      }
+    }
+    else {
+      window.open(url, '_blank')
+    }
+  }
+
+  async function showMainWindow() {
+    if (isTauriRuntime())
+      await invoke('show_main_window_cmd')
+  }
+
+  async function hidePopover() {
+    if (isTauriRuntime())
+      await invoke('hide_popover_cmd')
+  }
+
+  async function quitApp() {
+    if (isTauriRuntime())
+      await invoke('quit_app')
+  }
+
   async function restartAsAdmin() {
     await withBusy('restartAsAdmin', async () => {
-      clog('Requesting elevation…')
       try {
         await invoke('restart_as_admin')
       }
       catch (e) {
-        const msg = String(e)
-        clog(`Elevation failed: ${msg}`, 'error')
-        showToast(msg, 'error')
+        showToast(String(e), 'error')
       }
     })
   }
@@ -391,10 +619,12 @@ export function useForwardStore() {
         catch {
           adminStatus.value = false
         }
-        await detectIp()
-        await refresh()
+        await refresh(false, true)
         unlistenPortProxy = await listen('portproxy-changed', () => {
-          refresh()
+          refresh(false, true)
+        })
+        unlistenServices = await listen('services-updated', () => {
+          refresh(false, false)
         })
       }
       else {
@@ -404,14 +634,24 @@ export function useForwardStore() {
     return () => {
       unlistenPortProxy?.()
       unlistenPortProxy = null
+      unlistenServices?.()
+      unlistenServices = null
       initialized = false
     }
   }
 
   return {
+    services,
     rules,
-    wslPorts,
+    policies,
+    pinned,
+    distros,
     dockerContainers,
+    settings,
+    watcherStatus,
+    lanIps,
+    excludedRanges,
+    wslPorts,
     dataErrors,
     debugLog,
     wslIp,
@@ -428,13 +668,30 @@ export function useForwardStore() {
     clearLogs,
     detectIp,
     refresh,
-    addRule,
+    setServiceVisibility,
+    togglePin,
+    updatePinnedAlias,
+    promoteAutoToManual,
+    previewBatchRules,
+    addRulesBatch,
     deleteRule,
     deleteRules,
+    toggleFirewall,
+    toggleFirewallBatch,
     forwardPort,
     forwardAllPorts,
-    toggleFirewall,
     syncRulesToWslIp,
+    savePolicy,
+    togglePolicy,
+    deletePolicy,
+    updateSettings,
+    toggleAutoPaused,
+    toggleEmergencyStop,
+    serviceUrl,
+    openServiceUrl,
+    showMainWindow,
+    hidePopover,
+    quitApp,
     restartAsAdmin,
     init,
   }

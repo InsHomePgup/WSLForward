@@ -21,16 +21,22 @@ const navItems = computed<{
   badgeDanger?: boolean
 }[]>(() => [
   {
+    id: 'services',
+    label: t.value.navServices,
+    icon: 'i-material-symbols-hub-rounded',
+    badge: store.services.value.length,
+  },
+  {
+    id: 'policies',
+    label: t.value.navPolicies,
+    icon: 'i-material-symbols-auto-awesome-rounded',
+    badge: store.policies.value.filter(p => p.enabled).length,
+  },
+  {
     id: 'rules',
     label: t.value.navRules,
     icon: 'i-material-symbols-swap-horiz-rounded',
     badge: store.rules.value.length,
-  },
-  {
-    id: 'wsl',
-    label: t.value.navWslPorts,
-    icon: 'i-material-symbols-dns-rounded',
-    badge: store.wslPorts.value.length,
   },
   {
     id: 'docker',
