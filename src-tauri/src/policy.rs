@@ -79,12 +79,18 @@ pub struct ManagedRuleRecord {
     pub avoided_from: Option<u16>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
     pub auto_forward_paused: bool,
     pub emergency_stop: bool,
     pub minimize_to_tray: bool,
     pub cleanup_auto_on_exit: bool,
+    #[serde(default = "default_true")]
+    pub auto_cleanup_idle_rules: bool,
 }
 
 impl Default for AppSettings {
@@ -94,6 +100,7 @@ impl Default for AppSettings {
             emergency_stop: false,
             minimize_to_tray: true,
             cleanup_auto_on_exit: false,
+            auto_cleanup_idle_rules: true,
         }
     }
 }

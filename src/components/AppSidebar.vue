@@ -3,6 +3,7 @@ import type { NavTab } from '../types'
 import { useClipboard } from '@vueuse/core'
 import { computed } from 'vue'
 import { useForwardStore } from '../composables/useForwardStore'
+import { useUpdater } from '../composables/useUpdater'
 import { formatMsg, useI18n } from '../i18n'
 
 const emit = defineEmits<{
@@ -11,6 +12,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const store = useForwardStore()
+const updater = useUpdater()
 const { copy, copied } = useClipboard({ copiedDuring: 1800 })
 
 const navItems = computed<{
@@ -173,6 +175,37 @@ function copyWslIp() {
     </div>
 
     <div
+      v-if="updater.availableUpdate.value"
+      class="text-md-on-primary-container p-3 rounded-2xl bg-md-primary-container flex flex-col gap-2"
+    >
+      <div class="text-[12px] font-semibold flex gap-1.5 items-center">
+        <span class="i-material-symbols-system-update-alt-rounded text-[16px] shrink-0" />
+        <span class="truncate">{{ formatMsg(t.updateAvailable, { version: updater.availableUpdate.value.version }) }}</span>
+      </div>
+      <div v-if="updater.currentVersion.value" class="text-[11px] font-mono opacity-85">
+        v{{ updater.currentVersion.value }} → v{{ updater.availableUpdate.value.version }}
+      </div>
+      <div v-if="updater.downloading.value" class="rounded-full bg-md-on-primary-container/15 h-1.5 w-full overflow-hidden">
+        <div
+          class="rounded-full bg-md-primary h-full transition-all duration-150"
+          :style="{ width: `${updater.progressPercent.value}%` }"
+        />
+      </div>
+      <button
+        type="button"
+        class="m3-btn-filled text-[11px] h-8 w-full"
+        :disabled="updater.downloading.value"
+        @click="updater.installUpdate()"
+      >
+        <span
+          v-if="updater.downloading.value"
+          class="i-material-symbols-progress-activity text-[14px] animate-spin"
+        />
+        <span>{{ updater.downloading.value ? formatMsg(t.downloadingUpdate, { pct: updater.progressPercent.value }) : t.updateNow }}</span>
+      </button>
+    </div>
+
+    <div
       v-if="store.adminStatus.value"
       class="text-[12px] text-md-on-success-container font-medium px-3 py-2.5 rounded-2xl bg-md-success-container flex gap-2 items-center"
     >
@@ -207,6 +240,13 @@ function copyWslIp() {
         />
         <span>{{ t.runAsAdmin }}</span>
       </button>
+    </div>
+
+    <div
+      v-if="updater.currentVersion.value"
+      class="text-[10px] text-md-on-surface-variant/75 font-mono text-center"
+    >
+      {{ formatMsg(t.currentVersionLabel, { version: updater.currentVersion.value }) }}
     </div>
   </aside>
 </template>

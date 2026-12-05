@@ -219,6 +219,16 @@ async function confirmDelete() {
         </h2>
 
         <div class="flex items-center justify-between">
+          <span class="text-[12px] text-md-on-surface">{{ t.autoCleanupIdleLabel }}</span>
+          <M3Switch
+            :model-value="store.settings.value.auto_cleanup_idle_rules"
+            :disabled="store.isBusy('updateSettings')"
+            :aria-label="t.autoCleanupIdleLabel"
+            @toggle="store.updateSettings({ ...store.settings.value, auto_cleanup_idle_rules: !store.settings.value.auto_cleanup_idle_rules })"
+          />
+        </div>
+
+        <div class="flex items-center justify-between">
           <span class="text-[12px] text-md-on-surface">{{ t.minimizeToTrayLabel }}</span>
           <M3Switch
             :model-value="store.settings.value.minimize_to_tray"

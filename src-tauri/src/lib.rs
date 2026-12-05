@@ -531,6 +531,14 @@ async fn delete_policy(
 }
 
 #[tauri::command]
+async fn cleanup_idle_rules(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<BatchSummary, String> {
+    state.cleanup_idle_rules(&app).await
+}
+
+#[tauri::command]
 async fn update_settings(
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
@@ -556,6 +564,15 @@ async fn hide_popover_cmd(app: AppHandle) -> Result<(), String> {
     if let Some(pop) = app.get_webview_window("tray-popover") {
         let _ = pop.hide();
     }
+    Ok(())
+}
+
+#[tauri::command]
+async fn prepare_for_update(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state
+        .quitting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    state.bridge.stop_all().await;
     Ok(())
 }
 
@@ -684,11 +701,11 @@ fn start_registry_watcher(app: tauri::AppHandle, state: Arc<AppState>) {
                 }
             }
 
-            unsafe { RegCloseKey(hkey) };
+            let _ = unsafe { RegCloseKey(hkey) };
             thread::sleep(Duration::from_secs(1));
         }
 
-        unsafe { CloseHandle(event) };
+        let _ = unsafe { CloseHandle(event) };
     });
 }
 
@@ -698,6 +715,8 @@ fn start_registry_watcher(app: tauri::AppHandle, state: Arc<AppState>) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -768,9 +787,11 @@ pub fn run() {
             promote_auto_to_manual,
             save_policy,
             delete_policy,
+            cleanup_idle_rules,
             update_settings,
             show_main_window_cmd,
             hide_popover_cmd,
+            prepare_for_update,
             quit_app,
             restart_as_admin,
         ])

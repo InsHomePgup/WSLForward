@@ -127,6 +127,19 @@ async function commitAlias(svc: DiscoveredService) {
   editingAliasId.value = null
 }
 
+function handleEmergencyClick() {
+  if (store.settings.value.emergency_stop)
+    store.toggleEmergencyStop()
+  else
+    store.emergencyConfirmOpen.value = true
+}
+
+async function confirmEmergencyStop() {
+  store.emergencyConfirmOpen.value = false
+  if (!store.settings.value.emergency_stop)
+    await store.toggleEmergencyStop()
+}
+
 function visOptions(): { value: ServiceVisibility, label: string }[] {
   return [
     { value: 'stopped', label: t.value.visStopped },
@@ -186,7 +199,7 @@ function visOptions(): { value: ServiceVisibility, label: string }[] {
             : 'bg-md-error-container text-md-on-error-container hover:brightness-97'"
           :title="t.emergencyStopHint"
           :disabled="!store.adminStatus.value || store.isBusy('updateSettings')"
-          @click="store.toggleEmergencyStop()"
+          @click="handleEmergencyClick"
         >
           <span class="i-material-symbols-emergency-rounded text-[16px]" />
           <span>{{ store.settings.value.emergency_stop ? t.emergencyStopActive : t.emergencyStop }}</span>
@@ -505,5 +518,41 @@ function visOptions(): { value: ServiceVisibility, label: string }[] {
         </div>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="store.emergencyConfirmOpen.value"
+        class="p-4 bg-black/45 flex items-center inset-0 justify-center fixed z-50 backdrop-blur-[2px]"
+        @click.self="store.emergencyConfirmOpen.value = false"
+      >
+        <div class="p-5 border border-md-outline-variant/60 rounded-3xl bg-md-surface-lowest flex flex-col gap-4 max-w-sm w-full shadow-2xl">
+          <div class="flex gap-2.5 items-center">
+            <div class="text-md-on-error-container rounded-2xl bg-md-error-container flex shrink-0 h-10 w-10 items-center justify-center">
+              <span class="i-material-symbols-emergency-rounded text-[20px]" />
+            </div>
+            <h3 class="text-[16px] text-md-on-surface font-semibold m-0">
+              {{ t.emergencyConfirmTitle }}
+            </h3>
+          </div>
+          <p class="text-[12px] text-md-on-surface-variant leading-relaxed m-0">
+            {{ t.emergencyConfirmDesc }}
+          </p>
+          <div class="flex gap-2 justify-end">
+            <button type="button" class="m3-btn-text" @click="store.emergencyConfirmOpen.value = false">
+              {{ t.cancel }}
+            </button>
+            <button
+              type="button"
+              class="m3-btn-danger"
+              :disabled="store.isBusy('updateSettings')"
+              @click="confirmEmergencyStop"
+            >
+              <span class="i-material-symbols-emergency-rounded text-[15px]" />
+              <span>{{ t.emergencyConfirmBtn }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>

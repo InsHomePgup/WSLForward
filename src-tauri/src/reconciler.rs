@@ -13,7 +13,7 @@ use crate::firewall::{
     FirewallBitmap, FirewallRuleEntry,
 };
 use crate::loopback_bridge::LoopbackBridgeManager;
-use crate::netsh::{self, show_all_rules};
+use crate::netsh::{self, show_all_rules, BatchSummary};
 use crate::policy::{
     policy_matches_service, AppSettings, AutoForwardPolicy, ManagedRuleRecord, PinnedService,
     PolicyMatchType, PolicyStore, RuleSource, RuleTransport, ServiceVisibility,
@@ -127,6 +127,10 @@ pub struct AppState {
 
 fn managed_key(distro: &str, port: u16) -> String {
     format!("{}::{port}", distro.to_lowercase())
+}
+
+fn idle_key(listen_addr: &str, listen_port: u16) -> String {
+    format!("idle::{listen_addr}:{listen_port}")
 }
 
 fn pin_policy_id(pin_id: &str) -> String {
@@ -423,12 +427,16 @@ impl AppState {
         }
 
         // Handle pending removals for managed rules whose WSL socket vanished
+        let live_wsl_ports_all: HashSet<u16> = wsl_scan.sockets.iter().map(|s| s.port).collect();
+        let wsl_any_running = wsl_scan.distros.iter().any(|d| d.running);
+
         let mut pending = self.pending_removals.lock().await;
         for key in &live_keys {
             pending.remove(key);
         }
         let mut active_managed: Vec<ManagedRuleRecord> = Vec::new();
         let mut to_delete_netsh: Vec<(String, u16)> = Vec::new();
+        let mut to_close_fw_ports: Vec<u16> = Vec::new();
         let mut to_stop_bridges: Vec<u16> = Vec::new();
         let mut mutated_netsh = false;
 
@@ -438,7 +446,7 @@ impl AppState {
                 continue;
             }
             let grace_secs = if old.policy_id.starts_with("pin:") {
-                0
+                15
             } else {
                 policies
                     .iter()
@@ -456,6 +464,7 @@ impl AppState {
                 match old.transport {
                     RuleTransport::Netsh => {
                         to_delete_netsh.push((old.listen_addr.clone(), old.listen_port));
+                        to_close_fw_ports.push(old.listen_port);
                     }
                     RuleTransport::LoopbackBridge => {
                         to_stop_bridges.push(old.listen_port);
@@ -465,6 +474,33 @@ impl AppState {
                 reserved_listen_ports.insert(old.listen_port);
                 active_managed.push(old.clone());
             }
+        }
+
+        // Handle idle manual/legacy netsh rules when on-demand cleanup is enabled
+        if settings.auto_cleanup_idle_rules && wsl_any_running {
+            let mut active_idle_keys = HashSet::new();
+            for (la, lp, _, cp) in &netsh_rows {
+                let Ok(lp_u16) = lp.parse::<u16>() else { continue };
+                let Ok(cp_u16) = cp.parse::<u16>() else { continue };
+                if existing_managed_keys.contains(&(la.clone(), lp_u16)) {
+                    continue;
+                }
+                let ik = idle_key(la, lp_u16);
+                if live_wsl_ports_all.contains(&cp_u16) {
+                    pending.remove(&ik);
+                    continue;
+                }
+                active_idle_keys.insert(ik.clone());
+                let (started_at, _) = *pending.entry(ik.clone()).or_insert_with(|| (Instant::now(), 15));
+                if started_at.elapsed().as_secs() >= 15 {
+                    pending.remove(&ik);
+                    to_delete_netsh.push((la.clone(), lp_u16));
+                    to_close_fw_ports.push(lp_u16);
+                }
+            }
+            pending.retain(|k, _| !k.starts_with("idle::") || active_idle_keys.contains(k));
+        } else {
+            pending.retain(|k, _| !k.starts_with("idle::"));
         }
         drop(pending);
 
@@ -677,6 +713,9 @@ impl AppState {
 
         if !to_delete_netsh.is_empty() {
             let _ = netsh::delete_rules_batch(&to_delete_netsh).await;
+            if !to_close_fw_ports.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || close_firewall_ports(&to_close_fw_ports)).await;
+            }
             mutated_netsh = true;
         }
         if !to_add_netsh.is_empty() {
@@ -881,6 +920,53 @@ impl AppState {
         Ok(())
     }
 
+    pub async fn cleanup_idle_rules(&self, app: &AppHandle) -> Result<BatchSummary, String> {
+        let _lock = self.reconcile_lock.lock().await;
+        self.refresh_sources().await;
+
+        let wsl_scan = self.cached_wsl.read().await.clone();
+        let netsh_rows = self.cached_netsh.read().await.clone();
+        let live_ports: HashSet<u16> = wsl_scan.sockets.iter().map(|s| s.port).collect();
+
+        let mut targets: Vec<(String, u16)> = Vec::new();
+        let mut fw_ports: Vec<u16> = Vec::new();
+        for (la, lp, _, cp) in &netsh_rows {
+            let Ok(lp_u16) = lp.parse::<u16>() else { continue };
+            let Ok(cp_u16) = cp.parse::<u16>() else { continue };
+            if !live_ports.contains(&cp_u16) {
+                targets.push((la.clone(), lp_u16));
+                fw_ports.push(lp_u16);
+            }
+        }
+
+        if targets.is_empty() {
+            return Ok(BatchSummary {
+                succeeded: 0,
+                failed: Vec::new(),
+            });
+        }
+
+        let summary = netsh::delete_rules_batch(&targets).await?;
+        let _ = tokio::task::spawn_blocking(move || close_firewall_ports(&fw_ports)).await;
+
+        {
+            let del_set: HashSet<(String, u16)> = targets.into_iter().collect();
+            let mut guard = self.policy_store.write().await;
+            let prev_len = guard.managed.rules.len();
+            guard
+                .managed
+                .rules
+                .retain(|m| !del_set.contains(&(m.listen_addr.clone(), m.listen_port)));
+            if guard.managed.rules.len() != prev_len {
+                let _ = guard.save_managed();
+            }
+        }
+
+        self.refresh_sources().await;
+        let _ = app.emit("services-updated", ());
+        Ok(summary)
+    }
+
     pub async fn cleanup_on_exit(&self) {
         self.quitting.store(true, Ordering::SeqCst);
         self.bridge.stop_all().await;
@@ -980,7 +1066,12 @@ impl AppState {
                             rem,
                         )
                     }
-                    None => (RuleSource::Manual, None, "any".to_string(), None, None),
+                    None => {
+                        let rem = pending
+                            .get(&idle_key(la, lp_u16))
+                            .map(|(at, grace)| grace.saturating_sub(at.elapsed().as_secs()));
+                        (RuleSource::Manual, None, "any".to_string(), None, rem)
+                    }
                 };
 
             rules.push(PortProxyRule {

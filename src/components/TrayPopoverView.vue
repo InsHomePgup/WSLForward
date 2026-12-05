@@ -12,7 +12,21 @@ const store = useForwardStore()
 const { copy } = useClipboard()
 
 const copiedId = ref('')
+const confirmingEmergency = ref(false)
 let cleanupStore: (() => void) | null = null
+
+function handleEmergencyClick() {
+  if (store.settings.value.emergency_stop)
+    store.toggleEmergencyStop()
+  else
+    confirmingEmergency.value = true
+}
+
+async function confirmEmergency() {
+  confirmingEmergency.value = false
+  if (!store.settings.value.emergency_stop)
+    await store.toggleEmergencyStop()
+}
 
 const visibleServices = computed(() =>
   store.services.value.filter(s => s.wsl_live || s.pinned),
@@ -66,7 +80,7 @@ onUnmounted(() => {
             ? 'bg-md-error text-md-on-primary'
             : 'bg-md-error-container text-md-on-error-container'"
           :disabled="!store.adminStatus.value"
-          @click="store.toggleEmergencyStop()"
+          @click="handleEmergencyClick"
         >
           <span class="i-material-symbols-emergency-rounded text-[14px]" />
           <span>{{ store.settings.value.emergency_stop ? t.visStopped : t.emergencyStop }}</span>
@@ -191,6 +205,30 @@ onUnmounted(() => {
         >
           {{ t.popoverQuit }}
         </button>
+      </div>
+    </div>
+
+    <div
+      v-if="confirmingEmergency"
+      class="p-4 bg-black/50 flex items-center inset-0 justify-center absolute z-50 backdrop-blur-[2px]"
+      @click.self="confirmingEmergency = false"
+    >
+      <div class="p-4 border border-md-outline-variant/60 rounded-2xl bg-md-surface-lowest flex flex-col gap-3 w-full shadow-xl">
+        <div class="flex gap-2 items-center">
+          <span class="i-material-symbols-emergency-rounded text-[18px] text-md-error shrink-0" />
+          <span class="text-[13px] text-md-on-surface font-semibold">{{ t.emergencyConfirmTitle }}</span>
+        </div>
+        <p class="text-[11px] text-md-on-surface-variant leading-relaxed m-0">
+          {{ t.emergencyConfirmDesc }}
+        </p>
+        <div class="flex gap-2 justify-end">
+          <button type="button" class="m3-btn-text text-[11px] px-2.5 h-7" @click="confirmingEmergency = false">
+            {{ t.cancel }}
+          </button>
+          <button type="button" class="m3-btn-danger text-[11px] px-3 h-7" @click="confirmEmergency">
+            {{ t.emergencyConfirmBtn }}
+          </button>
+        </div>
       </div>
     </div>
   </div>

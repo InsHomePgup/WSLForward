@@ -60,6 +60,21 @@ pnpm tauri build
 
 构建产物输出至 `src-tauri/target/release/bundle/`。
 
+### WSL2 本地快速编译与调试 Windows 版本
+
+在 WSL2 中开发时，无需每次推送 GitHub Actions 等待发版，可直接调用 Windows 侧 Rust 工具链进行增量本地构建：
+
+```bash
+# 仅编译输出 Windows 可执行文件
+pnpm build:win
+
+# 编译完成后直接以管理员权限启动测试
+pnpm build:win -- --run
+```
+
+- **产物位置**：`%LOCALAPPDATA%\WSLForward-build\WSLForward.exe`（若旧版仍在系统托盘运行导致文件被占用，会自动输出为 `WSLForward-new.exe`，彻底退出旧版托盘即可覆盖回主文件）。
+- **实现要点**：[build-win.sh](scripts/build-win.sh) 先在 WSL2 编译前端 `dist/`，再通过 `robocopy.exe` 增量同步到 Windows 目录（保留 Windows 侧 `target/` 编译缓存），并携带 `--features tauri/custom-protocol` 调用 `cargo.exe build --release` 内嵌前端资源，避免启动时尝试连接 `http://localhost:1420`。
+
 ## 技术栈
 
 | 层级 | 技术 |

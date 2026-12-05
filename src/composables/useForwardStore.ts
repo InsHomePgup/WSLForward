@@ -40,6 +40,7 @@ const settings = ref<AppSettings>({
   emergency_stop: false,
   minimize_to_tray: true,
   cleanup_auto_on_exit: false,
+  auto_cleanup_idle_rules: true,
 })
 const watcherStatus = ref<WatcherStatus>('sleeping')
 const lanIps = ref<string[]>([])
@@ -56,9 +57,11 @@ const busyKeys = ref<Set<string>>(new Set())
 
 const activeNav = ref<NavTab>('services')
 const rulesSearchQuery = ref('')
+const emergencyConfirmOpen = ref(false)
 
 let unlistenPortProxy: (() => void) | null = null
 let unlistenServices: (() => void) | null = null
+let unlistenConfirmEmergency: (() => void) | null = null
 let initialized = false
 
 export function useForwardStore() {
@@ -104,6 +107,10 @@ export function useForwardStore() {
       return []
     return rules.value.filter(r => r.transport === 'netsh' && r.connect_addr !== ip)
   })
+
+  const idleRules = computed(() =>
+    rules.value.filter(r => r.transport === 'netsh' && !r.wsl_running),
+  )
 
   const forwardedConnectPorts = computed(() => {
     const set = new Set<number>()
@@ -557,6 +564,25 @@ export function useForwardStore() {
     })
   }
 
+  async function cleanupIdleRules() {
+    await withBusy('cleanupIdle', async () => {
+      clog('Cleaning up non-running WSL forwarding rules…')
+      try {
+        const summary = await invoke<BatchSummary>('cleanup_idle_rules')
+        if (summary.succeeded > 0)
+          showToast(formatMsg(t.value.toastIdleCleaned, { n: summary.succeeded }), 'success')
+        else
+          showToast(t.value.noIdleRules, 'info')
+        await refresh(false, false)
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Idle rule cleanup failed: ${msg}`, 'error')
+        showToast(msg, 'error')
+      }
+    })
+  }
+
   function serviceUrl(svc: DiscoveredService): string | null {
     const port = svc.listen_port ?? svc.connect_port
     if (!port)
@@ -626,6 +652,9 @@ export function useForwardStore() {
         unlistenServices = await listen('services-updated', () => {
           refresh(false, false)
         })
+        unlistenConfirmEmergency = await listen('confirm-emergency-stop', () => {
+          emergencyConfirmOpen.value = true
+        })
       }
       else {
         lastUpdated.value = new Date().toLocaleTimeString()
@@ -636,6 +665,8 @@ export function useForwardStore() {
       unlistenPortProxy = null
       unlistenServices?.()
       unlistenServices = null
+      unlistenConfirmEmergency?.()
+      unlistenConfirmEmergency = null
       initialized = false
     }
   }
@@ -660,7 +691,9 @@ export function useForwardStore() {
     consoleLogs,
     activeNav,
     rulesSearchQuery,
+    emergencyConfirmOpen,
     outdatedRules,
+    idleRules,
     forwardedConnectPorts,
     errorCount,
     isBusy,
@@ -687,6 +720,7 @@ export function useForwardStore() {
     updateSettings,
     toggleAutoPaused,
     toggleEmergencyStop,
+    cleanupIdleRules,
     serviceUrl,
     openServiceUrl,
     showMainWindow,

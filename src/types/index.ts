@@ -115,6 +115,7 @@ export interface AppSettings {
   emergency_stop: boolean
   minimize_to_tray: boolean
   cleanup_auto_on_exit: boolean
+  auto_cleanup_idle_rules: boolean
 }
 
 export interface BatchRuleSpec {

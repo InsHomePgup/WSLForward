@@ -40,6 +40,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": [
       "nsis"
     ],
@@ -71,6 +72,17 @@
         "displayLanguageSelector": false,
         "compression": "lzma",
         "installerHooks": "nsis/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYzMkExMDg3RTAzQ0Y5RTAKUldUZytUemdoeEFxODlRMm56dm54b3B3STN2TW56RU55bzBhZGw5TE1DTWg3MXdEdXRqcWxuaDkK",
+      "endpoints": [
+        "https://github.com/InsHomePgup/WSLForward/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

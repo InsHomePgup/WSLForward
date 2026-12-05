@@ -373,6 +373,13 @@ function resetFilters() {
           <span class="text-[13px] text-md-on-primary-container font-semibold tabular-nums">{{ lanCount }}</span>
         </div>
         <div
+          v-if="store.idleRules.value.length > 0"
+          class="px-3 py-1.5 rounded-xl bg-md-surface-container flex gap-2 items-center"
+        >
+          <span class="text-[11px] text-md-on-surface-variant">{{ t.kpiIdle }}</span>
+          <span class="text-[13px] text-md-on-surface font-semibold tabular-nums">{{ store.idleRules.value.length }}</span>
+        </div>
+        <div
           v-if="store.outdatedRules.value.length > 0"
           class="px-3 py-1.5 rounded-xl bg-md-warning-container flex gap-2 items-center"
         >
@@ -455,6 +462,20 @@ function resetFilters() {
         >
           <span class="i-material-symbols-swap-vert-rounded text-[15px]" />
           <span>{{ sortPillLabel }}</span>
+        </button>
+
+        <button
+          v-if="store.idleRules.value.length > 0"
+          type="button"
+          class="m3-btn-outlined px-3 h-8"
+          :disabled="!store.adminStatus.value || store.isBusy('cleanupIdle')"
+          @click="store.cleanupIdleRules()"
+        >
+          <span
+            class="text-[15px]"
+            :class="store.isBusy('cleanupIdle') ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-cleaning-services-rounded'"
+          />
+          <span>{{ t.cleanupIdleRules }} ({{ store.idleRules.value.length }})</span>
         </button>
 
         <button

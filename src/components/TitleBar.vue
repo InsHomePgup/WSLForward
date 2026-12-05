@@ -3,11 +3,13 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { isTauriRuntime, useForwardStore } from '../composables/useForwardStore'
 import { useTheme } from '../composables/useTheme'
-import { useI18n } from '../i18n'
+import { useUpdater } from '../composables/useUpdater'
+import { formatMsg, useI18n } from '../i18n'
 
 const { t, locale, setLocale } = useI18n()
 const { mode, cycleTheme } = useTheme()
 const store = useForwardStore()
+const updater = useUpdater()
 
 const isMaximized = ref(false)
 let unlistenResize: (() => void) | null = null
@@ -85,6 +87,35 @@ onUnmounted(() => {
       </span>
 
       <button
+        v-if="updater.availableUpdate.value"
+        type="button"
+        class="text-[11px] text-md-on-primary font-semibold mr-1 px-2.5 rounded-full bg-md-primary inline-flex gap-1 h-7 cursor-pointer transition-all items-center disabled:opacity-60 hover:brightness-105"
+        :title="formatMsg(t.updateAvailable, { version: updater.availableUpdate.value.version })"
+        :disabled="updater.downloading.value"
+        @click="updater.installUpdate()"
+      >
+        <span
+          class="text-[14px]"
+          :class="updater.downloading.value ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-system-update-alt-rounded'"
+        />
+        <span>{{ updater.downloading.value ? formatMsg(t.downloadingUpdate, { pct: updater.progressPercent.value }) : `v${updater.availableUpdate.value.version}` }}</span>
+      </button>
+
+      <button
+        v-else
+        type="button"
+        class="m3-icon-btn"
+        :title="updater.checking.value ? t.checkingUpdate : t.checkUpdate"
+        :disabled="updater.checking.value"
+        @click="updater.checkForUpdate(false)"
+      >
+        <span
+          class="text-[18px]"
+          :class="updater.checking.value ? 'i-material-symbols-progress-activity animate-spin text-md-primary' : 'i-material-symbols-system-update-alt-rounded'"
+        />
+      </button>
+
+      <button
         type="button"
         class="m3-icon-btn"
         :title="t.refresh"
@@ -94,6 +125,35 @@ onUnmounted(() => {
         <span
           class="i-material-symbols-refresh-rounded text-[18px]"
           :class="store.isBusy('refresh') ? 'animate-spin text-md-primary' : ''"
+        />
+      </button>
+
+      <button
+        v-if="updater.availableUpdate.value"
+        type="button"
+        class="text-[11px] text-md-on-primary font-semibold mr-1 px-2.5 rounded-full bg-md-primary inline-flex gap-1 h-7 cursor-pointer transition-all items-center disabled:opacity-60 hover:brightness-105"
+        :title="formatMsg(t.updateAvailable, { version: updater.availableUpdate.value.version })"
+        :disabled="updater.downloading.value"
+        @click="updater.installUpdate()"
+      >
+        <span
+          class="text-[14px]"
+          :class="updater.downloading.value ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-system-update-alt-rounded'"
+        />
+        <span>{{ updater.downloading.value ? formatMsg(t.downloadingUpdate, { pct: updater.progressPercent.value }) : `v${updater.availableUpdate.value.version}` }}</span>
+      </button>
+
+      <button
+        v-else
+        type="button"
+        class="m3-icon-btn"
+        :title="updater.checking.value ? t.checkingUpdate : t.checkUpdate"
+        :disabled="updater.checking.value"
+        @click="updater.checkForUpdate(false)"
+      >
+        <span
+          class="text-[18px]"
+          :class="updater.checking.value ? 'i-material-symbols-progress-activity animate-spin text-md-primary' : 'i-material-symbols-system-update-alt-rounded'"
         />
       </button>
 

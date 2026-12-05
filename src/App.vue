@@ -14,9 +14,11 @@ import ToastContainer from './components/ToastContainer.vue'
 import TrayPopoverView from './components/TrayPopoverView.vue'
 import { useForwardStore } from './composables/useForwardStore'
 import { useTheme } from './composables/useTheme'
+import { useUpdater } from './composables/useUpdater'
 
 useTheme()
 const store = useForwardStore()
+const updater = useUpdater()
 
 const isPopover = computed(() =>
   typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('view') === 'popover',
@@ -27,6 +29,7 @@ const dialogInitialMode = ref<'manual' | 'policy'>('manual')
 const editingPolicy = ref<AutoForwardPolicy | null>(null)
 
 let cleanupStore: (() => void) | null = null
+let updateCheckTimer: number | null = null
 
 function openAddRule() {
   editingPolicy.value = null
@@ -60,11 +63,18 @@ useEventListener(window, 'keydown', (e: KeyboardEvent) => {
 })
 
 onMounted(async () => {
-  if (!isPopover.value)
+  if (!isPopover.value) {
     cleanupStore = await store.init()
+    await updater.loadVersion()
+    updateCheckTimer = window.setTimeout(() => {
+      updater.checkForUpdate(true)
+    }, 2000)
+  }
 })
 
 onUnmounted(() => {
+  if (updateCheckTimer !== null)
+    window.clearTimeout(updateCheckTimer)
   cleanupStore?.()
 })
 </script>

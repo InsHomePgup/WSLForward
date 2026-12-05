@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, PhysicalPosition, Rect, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WindowEvent};
 
 use crate::reconciler::AppState;
 
@@ -47,13 +47,21 @@ pub fn setup_tray(app: &AppHandle, state: Arc<AppState>) -> tauri::Result<()> {
                         let app_c = app.clone();
                         let st = state.clone();
                         tauri::async_runtime::spawn(async move {
-                            {
-                                let mut guard = st.policy_store.write().await;
-                                guard.data.settings.emergency_stop =
-                                    !guard.data.settings.emergency_stop;
-                                let _ = guard.save_policies();
+                            let is_active = {
+                                let guard = st.policy_store.read().await;
+                                guard.data.settings.emergency_stop
+                            };
+                            if is_active {
+                                {
+                                    let mut guard = st.policy_store.write().await;
+                                    guard.data.settings.emergency_stop = false;
+                                    let _ = guard.save_policies();
+                                }
+                                st.reconcile(&app_c, true).await;
+                            } else {
+                                show_main_window(&app_c);
+                                let _ = app_c.emit("confirm-emergency-stop", ());
                             }
-                            st.reconcile(&app_c, true).await;
                         });
                     }
                     MENU_QUIT => {
