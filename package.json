@@ -15,7 +15,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2",
+    "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
@@ -25,7 +25,7 @@
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
     "@iconify-json/material-symbols": "^1.2.101",
-    "@tauri-apps/cli": "^2",
+    "@tauri-apps/cli": "^2.13.0",
     "@unocss/eslint-plugin": "^66.13.0",
     "@unocss/preset-icons": "^66.13.0",
     "@unocss/preset-wind4": "^66.6.8",
