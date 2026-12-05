@@ -1,4 +1,5 @@
 import { computed, ref } from 'vue'
+import { getDemoParam, isDemoMode } from '../demo/mockSnapshot'
 
 export type Locale = 'en' | 'zh-CN'
 
@@ -667,6 +668,11 @@ const zhCN: typeof en = {
 const messages = { en, 'zh-CN': zhCN }
 
 function detectLocale(): Locale {
+  if (isDemoMode()) {
+    const demoLang = getDemoParam('lang') as Locale | null
+    if (demoLang && demoLang in messages)
+      return demoLang
+  }
   const stored = localStorage.getItem('wslforward-locale') as Locale | null
   if (stored && stored in messages)
     return stored

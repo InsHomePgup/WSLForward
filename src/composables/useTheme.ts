@@ -1,6 +1,7 @@
 import type { ThemeMode } from '../types'
 import { useColorMode } from '@vueuse/core'
 import { computed } from 'vue'
+import { getDemoParam, isDemoMode } from '../demo/mockSnapshot'
 
 const mode = useColorMode<ThemeMode>({
   storageKey: 'wslforward-theme',
@@ -13,6 +14,12 @@ const mode = useColorMode<ThemeMode>({
     dark: 'dark',
   },
 })
+
+if (isDemoMode()) {
+  const demoTheme = getDemoParam('theme')
+  if (demoTheme === 'light' || demoTheme === 'dark' || demoTheme === 'auto')
+    mode.value = demoTheme
+}
 
 export function useTheme() {
   const isDark = computed(() => {

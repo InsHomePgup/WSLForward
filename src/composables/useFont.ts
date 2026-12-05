@@ -1,6 +1,7 @@
 import type { SystemFontInfo } from '../types'
 import { invoke } from '@tauri-apps/api/core'
 import { computed, ref, watchEffect } from 'vue'
+import { DEMO_SYSTEM_FONTS, isDemoMode } from '../demo/mockSnapshot'
 import { isTauriRuntime } from './useForwardStore'
 
 const KEY_EN = 'wslforward-font-en'
@@ -63,6 +64,11 @@ export function useFont() {
   }
 
   async function loadSystemFonts(force = false) {
+    if (isDemoMode()) {
+      systemFonts.value = DEMO_SYSTEM_FONTS
+      fontsLoaded.value = true
+      return
+    }
     if (!isTauriRuntime() || loadingFonts.value)
       return
     if (fontsLoaded.value && !force)

@@ -24,6 +24,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { computed, ref } from 'vue'
+import { createDemoSnapshot, getDemoParam, isDemoMode } from '../demo/mockSnapshot'
 import { formatMsg, useI18n } from '../i18n'
 import { useToast } from './useToast'
 
@@ -773,6 +774,15 @@ export function useForwardStore() {
             }),
           refresh(false, false, true),
         ])
+      }
+      else if (isDemoMode()) {
+        applySnapshot(createDemoSnapshot())
+        adminStatus.value = true
+        enabledCustomPanels.value = ['vite', 'docker']
+        const demoTab = getDemoParam('tab')
+        if (demoTab === 'rules' || demoTab === 'services' || demoTab === 'policies' || demoTab === 'console' || demoTab === 'settings')
+          activeNav.value = demoTab
+        lastUpdated.value = '14:30:00'
       }
       else {
         lastUpdated.value = new Date().toLocaleTimeString()

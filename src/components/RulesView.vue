@@ -3,6 +3,7 @@ import type { PortProxyRule } from '../types'
 import { useClipboard } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 import { useForwardStore } from '../composables/useForwardStore'
+import { getDemoParam, isDemoMode } from '../demo/mockSnapshot'
 import { formatMsg, useI18n } from '../i18n'
 import M3Switch from './M3Switch.vue'
 
@@ -47,7 +48,9 @@ const foldConsecutive = ref(true)
 const expandedGroups = ref<Set<string>>(new Set())
 const selectedKeys = ref<Set<string>>(new Set())
 const copiedRuleKey = ref('')
-const storedRulesView = localStorage.getItem('wslforward-rules-view')
+const storedRulesView = isDemoMode() && getDemoParam('view')
+  ? getDemoParam('view')
+  : localStorage.getItem('wslforward-rules-view')
 const viewMode = ref<ViewMode>(storedRulesView === 'card'
   ? 'card'
   : 'list')
@@ -909,7 +912,7 @@ function resetFilters() {
                 <td class="px-3 py-3">
                   <div class="flex flex-wrap gap-1.5 items-center">
                     <span
-                      class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 items-center"
+                      class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 whitespace-nowrap items-center"
                       :class="row.rule.win_state === 'listening'
                         ? 'bg-md-success-container text-md-on-success-container'
                         : row.rule.win_state === 'port_conflict'
@@ -922,7 +925,7 @@ function resetFilters() {
                     </span>
 
                     <span
-                      class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 items-center"
+                      class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 whitespace-nowrap items-center"
                       :class="row.rule.wsl_running
                         ? 'bg-md-success-container text-md-on-success-container'
                         : 'bg-md-surface-container text-md-on-surface-variant'"
@@ -940,8 +943,8 @@ function resetFilters() {
                   </div>
                 </td>
 
-                <td class="px-3 py-3" @click.stop>
-                  <div class="flex gap-2 items-center">
+                <td class="px-3 py-3 whitespace-nowrap" @click.stop>
+                  <div class="flex gap-2 whitespace-nowrap items-center">
                     <M3Switch
                       :model-value="row.rule.firewall_open"
                       :disabled="!store.adminStatus.value || row.rule.transport === 'loopback_bridge'"
@@ -950,7 +953,7 @@ function resetFilters() {
                       @toggle="store.toggleFirewall(row.rule)"
                     />
                     <span
-                      class="text-[11px] font-medium"
+                      class="text-[11px] font-medium whitespace-nowrap"
                       :class="row.rule.firewall_open ? 'text-md-success' : 'text-md-on-surface-variant'"
                     >
                       {{ row.rule.firewall_open ? t.lanAllowed : t.lanBlocked }}

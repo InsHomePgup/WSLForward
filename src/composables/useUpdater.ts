@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { relaunch } from '@tauri-apps/plugin-process'
 import { check } from '@tauri-apps/plugin-updater'
 import { ref, shallowRef } from 'vue'
+import { isDemoMode } from '../demo/mockSnapshot'
 import { formatMsg, useI18n } from '../i18n'
 import { isTauriRuntime, useForwardStore } from './useForwardStore'
 import { useToast } from './useToast'
@@ -23,6 +24,10 @@ export function useUpdater() {
   const store = useForwardStore()
 
   async function loadVersion() {
+    if (isDemoMode()) {
+      currentVersion.value = '2.0.0'
+      return
+    }
     if (!isTauriRuntime())
       return
     try {

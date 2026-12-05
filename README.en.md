@@ -1,51 +1,63 @@
 # WSLForward
 
-> GUI tool to manage `netsh portproxy` port forwarding rules for WSL2 on Windows — view, add, and delete rules without touching the command line.
-
-A lightweight Windows desktop app (built with Tauri + Vue) for managing WSL2 port forwarding. No more manual `netsh interface portproxy` commands.
+> A modern Windows GUI for WSL2 port forwarding (`netsh portproxy`), live service discovery, Windows Firewall LAN toggles, and auto-watch policies — zero command line needed.
 
 [中文文档](README.md)
 
 ---
 
-## Why
+## Screenshots
 
-WSL2 runs in a virtual machine with its own IP address that changes on every restart. To access WSL2 services from the local network or other devices, you need Windows `netsh portproxy` rules — and managing them manually is tedious.
+> Supports **English & Chinese UI** with **Light / Dark themes** (screenshots below mix 中文 & English interfaces and adapt automatically to GitHub's color theme).
 
-WSLForward gives you a GUI to:
-- View all active portproxy rules at a glance
-- Add and delete rules without touching the command line
-- Open/close a Windows Firewall rule with one click to let LAN devices reach a forwarded port
-- See which WSL ports are actually listening
-- Detect and integrate with Docker containers running inside WSL2
-- Re-launch as Administrator with one click if needed
+### 1. Port Forwarding Rules (Pin to Top · Fold Ranges · Card / List Views)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/rules-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/rules-light.png">
+  <img alt="Port Forwarding Rules screenshot" src="./docs/screenshots/rules-light.png">
+</picture>
+
+### 2. Active Services (English UI · Smart Categories · Batch Local / LAN Exposure)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/services-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/services-light.png">
+  <img alt="Active Services screenshot" src="./docs/screenshots/services-light.png">
+</picture>
+
+### 3. Settings (Optional Tray / Tray-less Resident · EN/ZH System Fonts)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/settings-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/settings-light.png">
+  <img alt="Settings screenshot" src="./docs/screenshots/settings-light.png">
+</picture>
+
+---
+
+## Highlights (v2.0)
+
+- **Instant Cold Start**: Native Win32 COM firewall enumeration (`INetFwPolicy2`), native `TokenElevation` admin check, progressive rules-first rendering, and async WSL / Docker background population
+- **Port Forwarding Rules**: Switch between Card and List views, fold consecutive port ranges, pin critical rules to the top (preserved even while offline), and 1-click sync after WSL2 IP changes
+- **Active Service Discovery**: Auto-discovers WSL2 listeners across distros plus Docker containers, classifies into `Vite / Frontend / Docker / Backend / Database / AI Tools / Other`, supports batch forwarding, and bridges `127.0.0.1`-only servers cleanly
+- **Auto-Watch Policies & Safety**: Auto-forward by port range, process name, Docker project, or distro with conflict auto-shift, idle rule cleanup, and 1-click Emergency Stop
+- **Tailored UX**: Direct-exit default (keeps existing `netsh` forwards active with 0 idle RAM) or optional background resident mode (with tray icon or tray-less instant wake-up), customizable quick sidebar panels, separate English/Chinese system fonts, and in-app updates
 
 ## Requirements
 
 - Windows 10 / 11
 - WSL2
-- **Must be run as Administrator** to manage portproxy rules
+- **Administrator privileges** required to manage Windows `netsh portproxy` and firewall rules (re-launch elevated in one click from the sidebar)
 
 ## Installation
 
-Download the latest release from the [Releases](https://github.com/InsHomePgup/WSLForward/releases) page:
+Download the latest release from [Releases](https://github.com/InsHomePgup/WSLForward/releases):
 
-- `WSLForward_x.x.x_x64-setup.exe` — installer (recommended)
-- `WSLForward_x.x.x_x64-portable.zip` — portable version (extract and run)
+- `WSLForward_x.x.x_x64-setup.exe` — NSIS installer (supports in-app update checks & auto-upgrade)
+- `WSLForward_x.x.x_x64-portable.zip` — portable single executable (extract and run)
 
-No additional runtime required — WebView2 is pre-installed on Windows 10/11.
-
-## Usage
-
-1. **Run as Administrator** (right-click → "Run as administrator"), or click the **Run as Admin** button inside the app
-2. The app auto-detects your WSL2 IP on startup
-3. **Add Rule** — enter listen address, listen port, connect address, connect port, then click Add
-4. Click any rule row to select it; use **Delete Selected** to remove
-5. In the **LAN** column, click **Allow LAN** to open a firewall rule for that port so other devices on the network can reach it; click **Block LAN** to revoke it
-6. The **Diagnostics** tab shows WSL listening ports and debug output
-7. The **Docker** tab lists running containers and lets you forward their ports in one click
-8. Use the resize handle between the rules table and the bottom panel to adjust layout
-9. Switch between **English** and **中文** with the language button in the header
+No extra runtime required — WebView2 is pre-installed on Windows 10 / 11.
 
 ## Build from Source
 
@@ -66,6 +78,7 @@ The installer will be output to `src-tauri/target/release/bundle/`.
 |-------|-----------|
 | Frontend | Vue 3 + TypeScript + Vite |
 | Styling | UnoCSS (Tailwind-compatible) |
-| Backend | Rust (Tauri v2) |
+| Backend | Rust (Tauri v2 + Win32 COM / Registry / GDI) |
+| Updater | `tauri-plugin-updater` + `tauri-plugin-process` |
 | Packaging | Tauri bundler (NSIS) + Portable |
 | CI | GitHub Actions (windows-latest) |

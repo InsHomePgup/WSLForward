@@ -3,6 +3,7 @@ import type { DiscoveredService, ServiceCategory, ServiceVisibility } from '../t
 import { useClipboard } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 import { isViteService, useForwardStore } from '../composables/useForwardStore'
+import { getDemoParam, isDemoMode } from '../demo/mockSnapshot'
 import { formatMsg, useI18n } from '../i18n'
 
 const props = defineProps<{
@@ -23,7 +24,9 @@ const { t } = useI18n()
 const store = useForwardStore()
 const { copy } = useClipboard()
 
-const storedView = localStorage.getItem('wslforward-services-view')
+const storedView = isDemoMode() && getDemoParam('view')
+  ? getDemoParam('view')
+  : localStorage.getItem('wslforward-services-view')
 const viewMode = ref<ViewMode>(storedView === 'list'
   ? 'list'
   : 'card')
