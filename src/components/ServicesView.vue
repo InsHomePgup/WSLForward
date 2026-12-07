@@ -3,6 +3,7 @@ import type { DiscoveredService, ServiceCategory, ServiceVisibility } from '../t
 import { useClipboard } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 import { isViteService, useForwardStore } from '../composables/useForwardStore'
+import { useToast } from '../composables/useToast'
 import { getDemoParam, isDemoMode } from '../demo/mockSnapshot'
 import { formatMsg, useI18n } from '../i18n'
 
@@ -22,6 +23,7 @@ type ViewMode = 'card' | 'list'
 
 const { t } = useI18n()
 const store = useForwardStore()
+const { showToast } = useToast()
 const { copy } = useClipboard()
 
 const storedView = isDemoMode() && getDemoParam('view')
@@ -37,6 +39,8 @@ const selectedIds = ref<Set<string>>(new Set())
 const copiedKey = ref('')
 const editingAliasId = ref<string | null>(null)
 const aliasDraft = ref('')
+const editingPortId = ref<string | null>(null)
+const portDraft = ref('')
 
 function setViewMode(mode: ViewMode) {
   viewMode.value = mode
@@ -300,6 +304,26 @@ async function commitAlias(svc: DiscoveredService) {
     return
   await store.updatePinnedAlias(svc.pinned_id, aliasDraft.value)
   editingAliasId.value = null
+}
+
+function startEditPort(svc: DiscoveredService) {
+  editingPortId.value = svc.id
+  portDraft.value = String(svc.listen_port ?? svc.connect_port)
+}
+
+function cancelEditPort() {
+  editingPortId.value = null
+}
+
+async function commitPort(svc: DiscoveredService) {
+  const port = Number(portDraft.value)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    showToast(t.value.singlePortError, 'warning')
+    return
+  }
+  const err = await store.updateServiceListenPort(svc, port)
+  if (!err)
+    editingPortId.value = null
 }
 
 function handleEmergencyClick() {
@@ -682,19 +706,70 @@ async function confirmEmergencyStop() {
               </td>
 
               <td class="px-3 py-2.5">
-                <div class="flex flex-wrap gap-1.5 cursor-default select-none items-center">
+                <div v-if="editingPortId === svc.id" class="flex gap-1 items-center" @click.stop>
+                  <input
+                    v-model="portDraft"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    class="m3-input font-mono h-7 w-22"
+                    :disabled="store.isBusy(`port:${svc.id}`)"
+                    @keyup.enter="commitPort(svc)"
+                    @keyup.esc="cancelEditPort"
+                  >
+                  <button
+                    type="button"
+                    class="m3-icon-btn text-md-success h-7 w-7"
+                    :title="t.saveRuleBtn"
+                    :disabled="store.isBusy(`port:${svc.id}`)"
+                    @click="commitPort(svc)"
+                  >
+                    <span
+                      class="text-[15px]"
+                      :class="store.isBusy(`port:${svc.id}`) ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-check-rounded'"
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    class="m3-icon-btn h-7 w-7"
+                    :title="t.cancel"
+                    :disabled="store.isBusy(`port:${svc.id}`)"
+                    @click="cancelEditPort"
+                  >
+                    <span class="i-material-symbols-close-rounded text-[15px]" />
+                  </button>
+                </div>
+                <div v-else class="flex flex-wrap gap-1.5 cursor-default select-none items-center">
                   <span class="text-[12px] text-md-on-surface font-mono font-semibold px-2 py-0.5 border border-md-outline-variant/50 rounded-md bg-md-surface-low">
                     :{{ svc.listen_port ?? svc.connect_port }}
                   </span>
+                  <span
+                    v-if="svc.listen_port !== null && svc.listen_port !== svc.connect_port"
+                    class="text-[10px] text-md-on-surface-variant font-mono"
+                  >
+                    → :{{ svc.connect_port }}
+                  </span>
+                  <button
+                    v-if="store.adminStatus.value && (svc.visibility !== 'stopped' || svc.pinned)"
+                    type="button"
+                    class="m3-icon-btn h-6 w-6"
+                    :title="t.editListenPort"
+                    @click.stop="startEditPort(svc)"
+                  >
+                    <span class="i-material-symbols-edit-rounded text-[13px]" />
+                  </button>
                   <span class="text-[10px] text-md-on-surface-variant font-mono px-1.5 py-0.5 rounded-md bg-md-surface-container">
                     {{ svc.wsl_bind === 'loopback' ? t.bindLoopback : t.bindAny }}
                   </span>
-                  <span
+                  <button
                     v-if="svc.avoided_from !== null"
-                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container/80"
+                    type="button"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container/80 cursor-pointer hover:brightness-97"
+                    :title="t.editListenPort"
+                    @click.stop="store.adminStatus.value && startEditPort(svc)"
                   >
                     {{ formatMsg(t.avoidedFrom, { from: svc.avoided_from, to: svc.listen_port ?? svc.connect_port }) }}
-                  </span>
+                  </button>
                 </div>
               </td>
 
@@ -922,9 +997,62 @@ async function confirmEmergencyStop() {
                   <span>{{ statusTag(svc).label }}</span>
                 </span>
 
-                <span class="text-[11px] text-md-on-surface font-mono font-semibold px-2 py-0.5 border border-md-outline-variant/50 rounded-md bg-md-surface-low">
-                  :{{ svc.listen_port ?? svc.connect_port }}
-                </span>
+                <div v-if="editingPortId === svc.id" class="flex gap-1 items-center" @click.stop>
+                  <input
+                    v-model="portDraft"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    class="m3-input font-mono h-6 w-20"
+                    :disabled="store.isBusy(`port:${svc.id}`)"
+                    @keyup.enter="commitPort(svc)"
+                    @keyup.esc="cancelEditPort"
+                  >
+                  <button
+                    type="button"
+                    class="m3-icon-btn text-md-success h-6 w-6"
+                    :title="t.saveRuleBtn"
+                    :disabled="store.isBusy(`port:${svc.id}`)"
+                    @click="commitPort(svc)"
+                  >
+                    <span
+                      class="text-[14px]"
+                      :class="store.isBusy(`port:${svc.id}`) ? 'i-material-symbols-progress-activity animate-spin' : 'i-material-symbols-check-rounded'"
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    class="m3-icon-btn h-6 w-6"
+                    :title="t.cancel"
+                    :disabled="store.isBusy(`port:${svc.id}`)"
+                    @click="cancelEditPort"
+                  >
+                    <span class="i-material-symbols-close-rounded text-[14px]" />
+                  </button>
+                </div>
+
+                <template v-else>
+                  <span class="text-[11px] text-md-on-surface font-mono font-semibold px-2 py-0.5 border border-md-outline-variant/50 rounded-md bg-md-surface-low">
+                    :{{ svc.listen_port ?? svc.connect_port }}
+                  </span>
+
+                  <span
+                    v-if="svc.listen_port !== null && svc.listen_port !== svc.connect_port"
+                    class="text-[10px] text-md-on-surface-variant font-mono"
+                  >
+                    → :{{ svc.connect_port }}
+                  </span>
+
+                  <button
+                    v-if="store.adminStatus.value && (svc.visibility !== 'stopped' || svc.pinned)"
+                    type="button"
+                    class="m3-icon-btn h-6 w-6"
+                    :title="t.editListenPort"
+                    @click.stop="startEditPort(svc)"
+                  >
+                    <span class="i-material-symbols-edit-rounded text-[13px]" />
+                  </button>
+                </template>
 
                 <span
                   class="text-[10px] font-mono px-1.5 py-0.5 rounded-md"
@@ -949,12 +1077,15 @@ async function confirmEmergencyStop() {
                   Auto{{ svc.policy_name ? ` · ${svc.policy_name}` : '' }}
                 </span>
 
-                <span
+                <button
                   v-if="svc.avoided_from !== null"
-                  class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container/80"
+                  type="button"
+                  class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container/80 cursor-pointer hover:brightness-97"
+                  :title="t.editListenPort"
+                  @click.stop="store.adminStatus.value && startEditPort(svc)"
                 >
                   {{ formatMsg(t.avoidedFrom, { from: svc.avoided_from, to: svc.listen_port ?? svc.connect_port }) }}
-                </span>
+                </button>
 
                 <span
                   v-if="svc.pending_remove_in_secs !== null"

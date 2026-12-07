@@ -128,6 +128,24 @@ fn batch_timeout(count: usize) -> Duration {
     Duration::from_secs(secs)
 }
 
+pub fn build_upsert_script(
+    la: &str,
+    lp: u16,
+    ca: &str,
+    cp: u16,
+    exists: bool,
+) -> Result<String, String> {
+    let la_v = validate_addr(la)?;
+    let ca_v = validate_addr(ca)?;
+    if lp == 0 || cp == 0 {
+        return Err("Ports must be between 1 and 65535".to_string());
+    }
+    let verb = if exists { "set" } else { "add" };
+    Ok(format!(
+        "interface portproxy {verb} v4tov4 listenaddress={la_v} listenport={lp} connectaddress={ca_v} connectport={cp}\nbye\n"
+    ))
+}
+
 pub fn build_add_script(rules: &[(String, u16, String, u16)]) -> Result<String, String> {
     let mut script = String::new();
     for (la, lp, ca, cp) in rules {
@@ -197,6 +215,42 @@ pub fn diff_deleted_rules(
         }
     }
     BatchSummary { succeeded, failed }
+}
+
+pub async fn upsert_rule(la: &str, lp: u16, ca: &str, cp: u16) -> Result<(), String> {
+    let la_v = validate_addr(la)?;
+    let ca_v = validate_addr(ca)?;
+    if lp == 0 || cp == 0 {
+        return Err("Ports must be between 1 and 65535".to_string());
+    }
+
+    let _guard = write_lock().lock().await;
+    tokio::task::spawn_blocking(move || {
+        let _internal = InternalWriteGuard::enter();
+        let (existing, err, _) = show_all_rules();
+        if let Some(e) = err {
+            return Err(e);
+        }
+        let exists = existing
+            .iter()
+            .any(|(rla, rlp, _, _)| rla == &la_v && rlp == &lp.to_string());
+        let script = build_upsert_script(&la_v, lp, &ca_v, cp, exists)?;
+        let (res, detail) = exec_with_stdin(&["netsh"], &script, Duration::from_secs(15));
+        let (actual, err2, _) = show_all_rules();
+        if let Some(e) = err2 {
+            return Err(format!("{e} ({detail})"));
+        }
+        let summary = diff_added_rules(&[(la_v, lp, ca_v, cp)], &actual);
+        if summary.succeeded == 0 {
+            if res.is_none() {
+                return Err(detail);
+            }
+            return Err(summary.failed.join("; "));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("netsh upsert task failed: {e}"))?
 }
 
 pub async fn add_rules_batch(rules: &[(String, u16, String, u16)]) -> Result<BatchSummary, String> {
@@ -376,5 +430,19 @@ Address         Port        Address         Port
         );
         assert_eq!(del_diff.succeeded, 1);
         assert_eq!(del_diff.failed, vec!["0.0.0.0:5000"]);
+    }
+
+    #[test]
+    fn builds_upsert_script_for_add_and_set() {
+        let set_script = build_upsert_script("0.0.0.0", 5000, "172.24.10.2", 5000, true).unwrap();
+        assert_eq!(
+            set_script,
+            "interface portproxy set v4tov4 listenaddress=0.0.0.0 listenport=5000 connectaddress=172.24.10.2 connectport=5000\nbye\n"
+        );
+        let add_script = build_upsert_script("*", 5001, "172.24.10.2", 5001, false).unwrap();
+        assert_eq!(
+            add_script,
+            "interface portproxy add v4tov4 listenaddress=* listenport=5001 connectaddress=172.24.10.2 connectport=5001\nbye\n"
+        );
     }
 }

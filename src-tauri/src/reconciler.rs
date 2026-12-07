@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use crate::firewall::{
     close_firewall_ports, gather_firewall_rules, open_firewall_ports, sync_policy_firewall_rules,
     sync_policy_firewall_rules_with_existing, FirewallBitmap, FirewallRuleEntry,
 };
-use crate::loopback_bridge::LoopbackBridgeManager;
+use crate::loopback_bridge::{ActiveBridgeInfo, LoopbackBridgeManager};
 use crate::netsh::{self, show_all_rules, BatchSummary};
 use crate::policy::{
     policy_matches_service, AppSettings, AutoForwardPolicy, ManagedRuleRecord, PinnedService,
@@ -62,6 +63,18 @@ pub struct ServiceVisibilityItem {
     pub connect_port: u16,
     pub alias: Option<String>,
     pub service_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct UpdateRulePayload {
+    pub old_listen_addr: String,
+    pub old_listen_port: u16,
+    pub old_transport: RuleTransport,
+    pub new_listen_addr: String,
+    pub new_listen_port: u16,
+    pub new_connect_addr: String,
+    pub new_connect_port: u16,
+    pub allow_lan: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -158,6 +171,106 @@ fn format_win_state(state: &WinPortState) -> (&'static str, Option<u32>) {
         WinPortState::PortConflict { pid } => ("port_conflict", Some(*pid)),
         WinPortState::Closed => ("closed", None),
     }
+}
+
+fn should_reuse_managed_port(
+    prev_listen: u16,
+    prev_avoided_from: Option<u16>,
+    preferred_listen: u16,
+) -> bool {
+    prev_listen == preferred_listen || prev_avoided_from == Some(preferred_listen)
+}
+
+fn validate_listen_addr(addr: &str) -> Result<String, String> {
+    let trimmed = addr.trim();
+    if trimmed == "*" {
+        return Ok("*".to_string());
+    }
+    trimmed
+        .parse::<Ipv4Addr>()
+        .map(|ip| ip.to_string())
+        .map_err(|_| format!("Invalid IPv4 address '{addr}'"))
+}
+
+fn validate_ipv4_addr(addr: &str) -> Result<String, String> {
+    addr.trim()
+        .parse::<Ipv4Addr>()
+        .map(|ip| ip.to_string())
+        .map_err(|_| format!("Invalid IPv4 address '{addr}'"))
+}
+
+fn is_port_in_use_elsewhere(
+    port: u16,
+    ignore_netsh: Option<(&str, u16)>,
+    netsh_rows: &[(String, String, String, String)],
+    bridges: &[ActiveBridgeInfo],
+) -> bool {
+    let used_by_netsh = netsh_rows.iter().any(|(la, lp, _, _)| {
+        let Ok(lp_u16) = lp.parse::<u16>() else {
+            return false;
+        };
+        if lp_u16 != port {
+            return false;
+        }
+        ignore_netsh != Some((la.as_str(), lp_u16))
+    });
+    let used_by_bridge = bridges.iter().any(|b| b.listen_port == port);
+    used_by_netsh || used_by_bridge
+}
+
+fn check_port_availability(
+    target_addr: &str,
+    target_port: u16,
+    ignore_netsh: Option<(&str, u16)>,
+    ignore_bridge_port: Option<u16>,
+    check_win_occupied: bool,
+    netsh_rows: &[(String, String, String, String)],
+    active_bridges: &[ActiveBridgeInfo],
+    win_snap: &WinNetSnapshot,
+) -> Result<(), String> {
+    if target_port == 0 {
+        return Err("Ports must be between 1 and 65535".to_string());
+    }
+    for (la, lp, _, _) in netsh_rows {
+        let Ok(lp_u16) = lp.parse::<u16>() else {
+            continue;
+        };
+        if lp_u16 != target_port {
+            continue;
+        }
+        if ignore_netsh == Some((la.as_str(), lp_u16)) {
+            continue;
+        }
+        let overlaps = la == target_addr
+            || la == "*"
+            || la == "0.0.0.0"
+            || target_addr == "*"
+            || target_addr == "0.0.0.0"
+            || target_addr == "LAN";
+        if overlaps {
+            return Err(format!(
+                "Port {target_port} is already used by another forwarding rule"
+            ));
+        }
+    }
+    for b in active_bridges {
+        if b.listen_port == target_port && ignore_bridge_port != Some(b.listen_port) {
+            return Err(format!(
+                "Port {target_port} is already used by another forwarding rule"
+            ));
+        }
+    }
+    if check_win_occupied {
+        if win_snap.is_in_excluded_range(target_port) {
+            return Err(format!(
+                "Port {target_port} is in Windows reserved port range"
+            ));
+        }
+        if let Some(pid) = win_snap.is_port_occupied_by_other(target_port) {
+            return Err(format!("Port {target_port} is occupied by PID {pid}"));
+        }
+    }
+    Ok(())
 }
 
 impl AppState {
@@ -463,6 +576,19 @@ impl AppState {
             })
             .collect();
 
+        let manual_connect_ports: HashSet<u16> = netsh_rows
+            .iter()
+            .filter_map(|(la, lp, _, cp)| {
+                let lp_u16 = lp.parse::<u16>().ok()?;
+                let cp_u16 = cp.parse::<u16>().ok()?;
+                if existing_managed_keys.contains(&(la.clone(), lp_u16)) {
+                    None
+                } else {
+                    Some(cp_u16)
+                }
+            })
+            .collect();
+
         let mut reserved_listen_ports: HashSet<u16> =
             manual_netsh_ports.iter().map(|(_, p)| *p).collect();
 
@@ -656,29 +782,41 @@ impl AppState {
         let mut policy_lan_ports: HashMap<String, Vec<u16>> = HashMap::new();
 
         for act in desired {
-            // Do not hijack manual netsh rules on the preferred listen port
+            // Do not hijack manual netsh rules on the preferred listen port or connect port
             if manual_netsh_ports.contains(&("0.0.0.0".to_string(), act.preferred_listen))
                 || manual_netsh_ports.contains(&("*".to_string(), act.preferred_listen))
+                || manual_connect_ports.contains(&act.connect_port)
             {
                 continue;
             }
 
             if act.wsl_bind == WslBindScope::Loopback {
                 if act.visibility == ServiceVisibility::Lan {
-                    let chosen_port = if let Some(prev) = existing_managed_map.get(&act.key) {
-                        if prev.transport == RuleTransport::LoopbackBridge
+                    let existing_bridge_prev = existing_managed_map.get(&act.key).filter(|prev| {
+                        prev.transport == RuleTransport::LoopbackBridge
+                            && should_reuse_managed_port(
+                                prev.listen_port,
+                                prev.avoided_from,
+                                act.preferred_listen,
+                            )
                             && !reserved_listen_ports.contains(&prev.listen_port)
-                        {
-                            prev.listen_port
-                        } else {
-                            act.preferred_listen
-                        }
+                    });
+                    let (chosen_port, avoided_from) = if let Some(prev) = existing_bridge_prev {
+                        (prev.listen_port, prev.avoided_from)
                     } else if win_snap.is_port_occupied_by_other(act.preferred_listen).is_some()
                         || win_snap.is_in_excluded_range(act.preferred_listen)
+                        || reserved_listen_ports.contains(&act.preferred_listen)
                     {
                         if act.auto_avoid {
                             match win_snap.find_free_port(act.preferred_listen, &reserved_listen_ports) {
-                                Some(p) => p,
+                                Some(p) => (
+                                    p,
+                                    if p != act.preferred_listen {
+                                        Some(act.preferred_listen)
+                                    } else {
+                                        None
+                                    },
+                                ),
                                 None => continue,
                             }
                         } else {
@@ -692,7 +830,7 @@ impl AppState {
                             continue;
                         }
                     } else {
-                        act.preferred_listen
+                        (act.preferred_listen, None)
                     };
 
                     if self
@@ -715,11 +853,7 @@ impl AppState {
                             policy_id: act.policy_id,
                             transport: RuleTransport::LoopbackBridge,
                             wsl_bind: WslBindScope::Loopback,
-                            avoided_from: if chosen_port != act.preferred_listen {
-                                Some(act.preferred_listen)
-                            } else {
-                                None
-                            },
+                            avoided_from,
                         });
                     }
                 } else if let Some(prev) = existing_managed_map.get(&act.key) {
@@ -742,7 +876,14 @@ impl AppState {
                 }
             }
 
-            let (listen_port, avoided_from) = if let Some(prev) = existing_rec.filter(|p| p.transport == RuleTransport::Netsh) {
+            let (listen_port, avoided_from) = if let Some(prev) = existing_rec.filter(|p| {
+                p.transport == RuleTransport::Netsh
+                    && should_reuse_managed_port(
+                        p.listen_port,
+                        p.avoided_from,
+                        act.preferred_listen,
+                    )
+            }) {
                 let conflict = win_snap.is_port_occupied_by_other(prev.listen_port);
                 let excluded = win_snap.is_in_excluded_range(prev.listen_port);
                 if conflict.is_some() || excluded {
@@ -919,6 +1060,14 @@ impl AppState {
                     if let Ok(mut ports) = parse_port_spec(&pol.ports) {
                         let ex: HashSet<u16> = pol.exclude_ports.iter().copied().collect();
                         ports = subtract_port_sets(&ports, &ex);
+                        if let Some(extra) = policy_lan_ports.get(&pol.id) {
+                            for &p in extra {
+                                if !ports.contains(&p) {
+                                    ports.push(p);
+                                }
+                            }
+                            ports.sort_unstable();
+                        }
                         if !ports.is_empty() {
                             desired_fw_policies
                                 .push((pol.id.clone(), format_compact_port_spec(&ports)));
@@ -1250,6 +1399,563 @@ impl AppState {
 
         self.reconcile(app, false).await;
         Ok(mutated_count)
+    }
+
+    async fn resolve_service_display_name(&self, distro: &str, port: u16) -> String {
+        let wsl_scan = self.cached_wsl.read().await;
+        let containers = self.cached_docker.read().await;
+        let dm = find_docker_matches(&containers, port);
+        if let Some(first) = dm.first() {
+            return first.name.clone();
+        }
+        if let Some(sock) = wsl_scan
+            .sockets
+            .iter()
+            .find(|s| s.distro.eq_ignore_ascii_case(distro) && s.port == port)
+        {
+            match (&sock.framework, &sock.project_dir, &sock.process_name) {
+                (Some(fw), Some(dir), _) => return format!("{fw} · {dir}"),
+                (Some(fw), None, _) => return fw.clone(),
+                (None, Some(dir), Some(proc_name)) => return format!("{proc_name} · {dir}"),
+                (None, None, Some(proc_name)) => return proc_name.clone(),
+                _ => {}
+            }
+        }
+        format!("port-{port}")
+    }
+
+    pub async fn update_rule(
+        &self,
+        app: &AppHandle,
+        payload: UpdateRulePayload,
+    ) -> Result<(), String> {
+        if payload.new_listen_port == 0 || payload.new_connect_port == 0 {
+            return Err("Ports must be between 1 and 65535".to_string());
+        }
+
+        self.refresh_fast_sources().await;
+
+        let netsh_rows = self.cached_netsh.read().await.clone();
+        let win_snap = self.cached_win_net.read().await.clone();
+        let bridges = self.bridge.active_bridges().await;
+
+        let managed_rec = {
+            let guard = self.policy_store.read().await;
+            guard
+                .managed
+                .rules
+                .iter()
+                .find(|m| match payload.old_transport {
+                    RuleTransport::LoopbackBridge => {
+                        m.transport == RuleTransport::LoopbackBridge
+                            && m.listen_port == payload.old_listen_port
+                    }
+                    RuleTransport::Netsh => {
+                        m.transport == RuleTransport::Netsh
+                            && m.listen_addr == payload.old_listen_addr
+                            && m.listen_port == payload.old_listen_port
+                    }
+                })
+                .cloned()
+        };
+
+        if payload.old_transport == RuleTransport::LoopbackBridge {
+            if payload.new_listen_port == payload.old_listen_port {
+                return Ok(());
+            }
+            check_port_availability(
+                "LAN",
+                payload.new_listen_port,
+                None,
+                Some(payload.old_listen_port),
+                true,
+                &netsh_rows,
+                &bridges,
+                &win_snap,
+            )?;
+
+            let (distro, connect_port) = if let Some(rec) = &managed_rec {
+                (rec.distro.clone(), rec.connect_port)
+            } else if let Some(b) = bridges
+                .iter()
+                .find(|b| b.listen_port == payload.old_listen_port)
+            {
+                let fallback_distro = {
+                    let wsl_scan = self.cached_wsl.read().await;
+                    wsl_scan
+                        .sockets
+                        .iter()
+                        .find(|s| s.port == b.target_port)
+                        .map(|s| s.distro.clone())
+                        .or_else(|| wsl_scan.distros.first().map(|d| d.name.clone()))
+                        .unwrap_or_else(|| "Ubuntu".to_string())
+                };
+                (fallback_distro, b.target_port)
+            } else {
+                return Err("Loopback bridge rule not found".to_string());
+            };
+
+            self.bridge
+                .start_bridge(payload.new_listen_port, connect_port, &win_snap.lan_ips)
+                .await?;
+            self.bridge.stop_bridge(payload.old_listen_port).await;
+
+            let derived_name = self.resolve_service_display_name(&distro, connect_port).await;
+            {
+                let mut guard = self.policy_store.write().await;
+                let prev_len = guard.managed.rules.len();
+                let target_key = managed_key(&distro, connect_port);
+                guard.managed.rules.retain(|m| {
+                    managed_key(&m.distro, m.connect_port) != target_key
+                        && !(m.transport == RuleTransport::LoopbackBridge
+                            && m.listen_port == payload.old_listen_port)
+                });
+                if guard.managed.rules.len() != prev_len {
+                    guard.save_managed()?;
+                }
+
+                if let Some(pin) = guard.data.pinned.iter_mut().find(|p| {
+                    p.distro.eq_ignore_ascii_case(&distro) && p.connect_port == connect_port
+                }) {
+                    pin.preferred_listen_port = payload.new_listen_port;
+                    pin.visibility = ServiceVisibility::Lan;
+                    pin.auto_avoid_conflict = false;
+                } else {
+                    let id = format!(
+                        "{}-{}",
+                        distro.to_lowercase().replace(' ', "_"),
+                        connect_port
+                    );
+                    guard.data.pinned.push(PinnedService {
+                        id,
+                        distro,
+                        connect_port,
+                        preferred_listen_port: payload.new_listen_port,
+                        alias: String::new(),
+                        service_name: derived_name,
+                        visibility: ServiceVisibility::Lan,
+                        auto_avoid_conflict: false,
+                    });
+                }
+                guard.save_policies()?;
+            }
+
+            self.refresh_fast_sources().await;
+            self.reconcile(app, false).await;
+            return Ok(());
+        }
+
+        let new_la = validate_listen_addr(&payload.new_listen_addr)?;
+        let new_ca = validate_ipv4_addr(&payload.new_connect_addr)?;
+
+        if let Some(rec) = managed_rec.as_ref().filter(|rec| {
+            new_la == "0.0.0.0" && new_ca == rec.connect_addr && payload.new_connect_port == rec.connect_port
+        }) {
+            if payload.new_listen_port != payload.old_listen_port {
+                check_port_availability(
+                    &new_la,
+                    payload.new_listen_port,
+                    Some((&payload.old_listen_addr, payload.old_listen_port)),
+                    None,
+                    true,
+                    &netsh_rows,
+                    &bridges,
+                    &win_snap,
+                )?;
+                let old_exists = netsh_rows.iter().any(|(la, lp, _, _)| {
+                    la == &payload.old_listen_addr
+                        && lp.parse::<u16>().ok() == Some(payload.old_listen_port)
+                });
+                if old_exists {
+                    netsh::delete_rules_batch(&[(
+                        payload.old_listen_addr.clone(),
+                        payload.old_listen_port,
+                    )])
+                    .await?;
+                }
+                if !is_port_in_use_elsewhere(
+                    payload.old_listen_port,
+                    Some((&payload.old_listen_addr, payload.old_listen_port)),
+                    &netsh_rows,
+                    &bridges,
+                ) {
+                    let old_lp = payload.old_listen_port;
+                    let _ = tokio::task::spawn_blocking(move || close_firewall_ports(&[old_lp]))
+                        .await;
+                }
+            }
+
+            let derived_name = self
+                .resolve_service_display_name(&rec.distro, rec.connect_port)
+                .await;
+            let new_vis = if payload.allow_lan {
+                ServiceVisibility::Lan
+            } else {
+                ServiceVisibility::Local
+            };
+            {
+                let mut guard = self.policy_store.write().await;
+                let target_key = managed_key(&rec.distro, rec.connect_port);
+                let prev_len = guard.managed.rules.len();
+                guard
+                    .managed
+                    .rules
+                    .retain(|m| managed_key(&m.distro, m.connect_port) != target_key);
+                if guard.managed.rules.len() != prev_len {
+                    guard.save_managed()?;
+                }
+
+                if let Some(pr) = guard.data.pinned_rules.iter_mut().find(|r| {
+                    r.listen_addr == payload.old_listen_addr
+                        && r.listen_port == payload.old_listen_port
+                }) {
+                    pr.listen_addr = new_la;
+                    pr.listen_port = payload.new_listen_port;
+                    pr.connect_port = payload.new_connect_port;
+                    pr.allow_lan = payload.allow_lan;
+                }
+
+                if let Some(pin) = guard.data.pinned.iter_mut().find(|p| {
+                    p.distro.eq_ignore_ascii_case(&rec.distro)
+                        && p.connect_port == rec.connect_port
+                }) {
+                    pin.preferred_listen_port = payload.new_listen_port;
+                    pin.visibility = new_vis;
+                    pin.auto_avoid_conflict = false;
+                } else {
+                    let id = format!(
+                        "{}-{}",
+                        rec.distro.to_lowercase().replace(' ', "_"),
+                        rec.connect_port
+                    );
+                    guard.data.pinned.push(PinnedService {
+                        id,
+                        distro: rec.distro.clone(),
+                        connect_port: rec.connect_port,
+                        preferred_listen_port: payload.new_listen_port,
+                        alias: String::new(),
+                        service_name: derived_name,
+                        visibility: new_vis,
+                        auto_avoid_conflict: false,
+                    });
+                }
+                guard.save_policies()?;
+            }
+
+            self.refresh_fast_sources().await;
+            self.reconcile(app, false).await;
+            return Ok(());
+        }
+
+        let endpoint_changed =
+            new_la != payload.old_listen_addr || payload.new_listen_port != payload.old_listen_port;
+        if endpoint_changed {
+            check_port_availability(
+                &new_la,
+                payload.new_listen_port,
+                Some((&payload.old_listen_addr, payload.old_listen_port)),
+                None,
+                false,
+                &netsh_rows,
+                &bridges,
+                &win_snap,
+            )?;
+            let res = netsh::add_rules_batch(&[(
+                new_la.clone(),
+                payload.new_listen_port,
+                new_ca.clone(),
+                payload.new_connect_port,
+            )])
+            .await?;
+            if res.succeeded == 0 {
+                return Err(res.failed.join("; "));
+            }
+            let old_exists = netsh_rows.iter().any(|(la, lp, _, _)| {
+                la == &payload.old_listen_addr
+                    && lp.parse::<u16>().ok() == Some(payload.old_listen_port)
+            });
+            if old_exists {
+                let _ = netsh::delete_rules_batch(&[(
+                    payload.old_listen_addr.clone(),
+                    payload.old_listen_port,
+                )])
+                .await?;
+            }
+        } else {
+            netsh::upsert_rule(
+                &new_la,
+                payload.new_listen_port,
+                &new_ca,
+                payload.new_connect_port,
+            )
+            .await?;
+        }
+
+        {
+            let mut guard = self.policy_store.write().await;
+            let mut policies_changed = false;
+            if let Some(rec) = &managed_rec {
+                let target_key = managed_key(&rec.distro, rec.connect_port);
+                let prev_len = guard.managed.rules.len();
+                guard
+                    .managed
+                    .rules
+                    .retain(|m| managed_key(&m.distro, m.connect_port) != target_key);
+                if guard.managed.rules.len() != prev_len {
+                    guard.save_managed()?;
+                }
+                if rec.connect_port != payload.new_connect_port && rec.policy_id.starts_with("pin:")
+                {
+                    if let Some(pin) = guard.data.pinned.iter_mut().find(|p| {
+                        p.distro.eq_ignore_ascii_case(&rec.distro)
+                            && p.connect_port == rec.connect_port
+                    }) {
+                        pin.visibility = ServiceVisibility::Stopped;
+                        policies_changed = true;
+                    }
+                }
+            }
+            if let Some(pr) = guard.data.pinned_rules.iter_mut().find(|r| {
+                r.listen_addr == payload.old_listen_addr && r.listen_port == payload.old_listen_port
+            }) {
+                pr.listen_addr = new_la;
+                pr.listen_port = payload.new_listen_port;
+                pr.connect_port = payload.new_connect_port;
+                pr.allow_lan = payload.allow_lan;
+                policies_changed = true;
+            }
+            if policies_changed {
+                guard.save_policies()?;
+            }
+        }
+
+        if payload.old_listen_port != payload.new_listen_port
+            && !is_port_in_use_elsewhere(
+                payload.old_listen_port,
+                Some((&payload.old_listen_addr, payload.old_listen_port)),
+                &netsh_rows,
+                &bridges,
+            )
+        {
+            let old_lp = payload.old_listen_port;
+            let _ = tokio::task::spawn_blocking(move || close_firewall_ports(&[old_lp])).await;
+        }
+        let new_lp = payload.new_listen_port;
+        let allow_lan = payload.allow_lan;
+        tokio::task::spawn_blocking(move || {
+            if allow_lan {
+                open_firewall_ports(&[new_lp])
+            } else {
+                close_firewall_ports(&[new_lp])
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        self.refresh_fast_sources().await;
+        self.reconcile(app, false).await;
+        Ok(())
+    }
+
+    pub async fn update_service_listen_port(
+        &self,
+        app: &AppHandle,
+        distro: String,
+        connect_port: u16,
+        new_listen_port: u16,
+        alias: Option<String>,
+        service_name: Option<String>,
+    ) -> Result<(), String> {
+        if new_listen_port == 0 {
+            return Err("Ports must be between 1 and 65535".to_string());
+        }
+
+        self.refresh_fast_sources().await;
+
+        let (netsh_rows, fw_rules, win_snap, bridges, managed_rules) = {
+            let rows = self.cached_netsh.read().await.clone();
+            let fw = self.cached_fw.read().await.clone();
+            let win = self.cached_win_net.read().await.clone();
+            let b = self.bridge.active_bridges().await;
+            let guard = self.policy_store.read().await;
+            (rows, fw, win, b, guard.managed.rules.clone())
+        };
+        let fw_bitmap = FirewallBitmap::from_rules(&fw_rules);
+        let managed_set: HashSet<(String, u16)> = managed_rules
+            .iter()
+            .filter(|m| m.transport == RuleTransport::Netsh)
+            .map(|m| (m.listen_addr.clone(), m.listen_port))
+            .collect();
+
+        let existing_manual = netsh_rows.iter().find_map(|(la, lp, ca, cp)| {
+            let lp_u16 = lp.parse::<u16>().ok()?;
+            let cp_u16 = cp.parse::<u16>().ok()?;
+            if cp_u16 == connect_port && !managed_set.contains(&(la.clone(), lp_u16)) {
+                Some((la.clone(), lp_u16, ca.clone()))
+            } else {
+                None
+            }
+        });
+
+        if let Some((old_la, old_lp, old_ca)) = existing_manual {
+            if old_lp == new_listen_port {
+                return Ok(());
+            }
+            check_port_availability(
+                &old_la,
+                new_listen_port,
+                Some((&old_la, old_lp)),
+                None,
+                true,
+                &netsh_rows,
+                &bridges,
+                &win_snap,
+            )?;
+            return self
+                .update_rule(
+                    app,
+                    UpdateRulePayload {
+                        old_listen_addr: old_la.clone(),
+                        old_listen_port: old_lp,
+                        old_transport: RuleTransport::Netsh,
+                        new_listen_addr: old_la,
+                        new_listen_port,
+                        new_connect_addr: old_ca,
+                        new_connect_port: connect_port,
+                        allow_lan: fw_bitmap.is_open(old_lp),
+                    },
+                )
+                .await;
+        }
+
+        let target_key = managed_key(&distro, connect_port);
+        let existing_managed = managed_rules
+            .iter()
+            .find(|m| managed_key(&m.distro, m.connect_port) == target_key)
+            .cloned();
+
+        let ignore_netsh = existing_managed
+            .as_ref()
+            .filter(|m| m.transport == RuleTransport::Netsh)
+            .map(|m| (m.listen_addr.as_str(), m.listen_port));
+        let ignore_bridge = existing_managed
+            .as_ref()
+            .filter(|m| m.transport == RuleTransport::LoopbackBridge)
+            .map(|m| m.listen_port);
+
+        if existing_managed.as_ref().map(|m| m.listen_port) != Some(new_listen_port) {
+            check_port_availability(
+                "0.0.0.0",
+                new_listen_port,
+                ignore_netsh,
+                ignore_bridge,
+                true,
+                &netsh_rows,
+                &bridges,
+                &win_snap,
+            )?;
+        }
+
+        let existing_pin_vis = {
+            let guard = self.policy_store.read().await;
+            guard
+                .data
+                .pinned
+                .iter()
+                .find(|p| p.distro.eq_ignore_ascii_case(&distro) && p.connect_port == connect_port)
+                .map(|p| p.visibility)
+        };
+        let target_visibility = if let Some(vis) = existing_pin_vis.filter(|v| *v != ServiceVisibility::Stopped) {
+            vis
+        } else if let Some(m) = &existing_managed {
+            if m.transport == RuleTransport::LoopbackBridge || fw_bitmap.is_open(m.listen_port) {
+                ServiceVisibility::Lan
+            } else {
+                ServiceVisibility::Local
+            }
+        } else {
+            existing_pin_vis.unwrap_or(ServiceVisibility::Stopped)
+        };
+
+        if let Some(m) = &existing_managed {
+            if m.transport == RuleTransport::LoopbackBridge && m.listen_port != new_listen_port {
+                self.bridge
+                    .start_bridge(new_listen_port, connect_port, &win_snap.lan_ips)
+                    .await?;
+                self.bridge.stop_bridge(m.listen_port).await;
+            } else if m.transport == RuleTransport::Netsh && m.listen_port != new_listen_port {
+                let old_exists = netsh_rows.iter().any(|(la, lp, _, _)| {
+                    la == &m.listen_addr && lp.parse::<u16>().ok() == Some(m.listen_port)
+                });
+                if old_exists {
+                    netsh::delete_rules_batch(&[(m.listen_addr.clone(), m.listen_port)]).await?;
+                }
+                if !is_port_in_use_elsewhere(
+                    m.listen_port,
+                    Some((&m.listen_addr, m.listen_port)),
+                    &netsh_rows,
+                    &bridges,
+                ) {
+                    let old_lp = m.listen_port;
+                    let _ = tokio::task::spawn_blocking(move || close_firewall_ports(&[old_lp]))
+                        .await;
+                }
+            }
+        }
+
+        {
+            let mut guard = self.policy_store.write().await;
+            let prev_len = guard.managed.rules.len();
+            guard
+                .managed
+                .rules
+                .retain(|m| managed_key(&m.distro, m.connect_port) != target_key);
+            if guard.managed.rules.len() != prev_len {
+                guard.save_managed()?;
+            }
+
+            if let Some(m) = &existing_managed {
+                if m.transport == RuleTransport::Netsh && m.listen_port != new_listen_port {
+                    if let Some(pr) = guard.data.pinned_rules.iter_mut().find(|r| {
+                        r.listen_addr == m.listen_addr && r.listen_port == m.listen_port
+                    }) {
+                        pr.listen_port = new_listen_port;
+                    }
+                }
+            }
+
+            if let Some(pin) = guard
+                .data
+                .pinned
+                .iter_mut()
+                .find(|p| p.distro.eq_ignore_ascii_case(&distro) && p.connect_port == connect_port)
+            {
+                pin.preferred_listen_port = new_listen_port;
+                pin.visibility = target_visibility;
+                pin.auto_avoid_conflict = false;
+            } else {
+                let id = format!(
+                    "{}-{}",
+                    distro.to_lowercase().replace(' ', "_"),
+                    connect_port
+                );
+                guard.data.pinned.push(PinnedService {
+                    id,
+                    distro,
+                    connect_port,
+                    preferred_listen_port: new_listen_port,
+                    alias: alias.unwrap_or_default(),
+                    service_name: service_name.unwrap_or_else(|| format!("port-{connect_port}")),
+                    visibility: target_visibility,
+                    auto_avoid_conflict: false,
+                });
+            }
+            guard.save_policies()?;
+        }
+
+        self.refresh_fast_sources().await;
+        self.reconcile(app, false).await;
+        Ok(())
     }
 
     pub async fn cleanup_idle_rules(&self, app: &AppHandle) -> Result<BatchSummary, String> {
@@ -1799,4 +2505,148 @@ fn find_docker_matches(containers: &[DockerContainer], port: u16) -> Vec<DockerM
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win_net::WinTcpListener;
+
+    #[test]
+    fn reuses_managed_port_only_for_matching_or_avoided_preference() {
+        assert!(should_reuse_managed_port(3000, None, 3000));
+        assert!(should_reuse_managed_port(13000, Some(3000), 3000));
+        assert!(!should_reuse_managed_port(13000, Some(3000), 3001));
+        assert!(!should_reuse_managed_port(3000, None, 3001));
+    }
+
+    #[test]
+    fn checks_port_availability_across_rules_bridges_and_win_net() {
+        let netsh_rows = vec![
+            (
+                "0.0.0.0".to_string(),
+                "3000".to_string(),
+                "172.28.10.2".to_string(),
+                "3000".to_string(),
+            ),
+            (
+                "127.0.0.1".to_string(),
+                "4000".to_string(),
+                "172.28.10.2".to_string(),
+                "4000".to_string(),
+            ),
+        ];
+        let bridges = vec![ActiveBridgeInfo {
+            listen_port: 5173,
+            target_port: 5173,
+            bound_ips: vec!["192.168.1.10".to_string()],
+        }];
+        let win_snap = WinNetSnapshot {
+            listeners: vec![WinTcpListener {
+                addr: Ipv4Addr::UNSPECIFIED,
+                port: 8080,
+                pid: 4242,
+            }],
+            iphlpsvc_pid: Some(100),
+            self_pid: 200,
+            lan_ips: vec!["192.168.1.10".to_string()],
+            excluded_ranges: vec![(9000, 9010)],
+        };
+
+        assert!(check_port_availability(
+            "0.0.0.0",
+            3001,
+            None,
+            None,
+            true,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_ok());
+
+        assert!(check_port_availability(
+            "0.0.0.0",
+            3000,
+            Some(("0.0.0.0", 3000)),
+            None,
+            true,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_ok());
+
+        assert!(check_port_availability(
+            "0.0.0.0",
+            3000,
+            None,
+            None,
+            true,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_err());
+
+        assert!(check_port_availability(
+            "0.0.0.0",
+            5173,
+            None,
+            None,
+            true,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_err());
+
+        assert!(check_port_availability(
+            "LAN",
+            5173,
+            None,
+            Some(5173),
+            true,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_ok());
+
+        assert!(check_port_availability(
+            "0.0.0.0",
+            8080,
+            None,
+            None,
+            true,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_err());
+
+        assert!(check_port_availability(
+            "0.0.0.0",
+            9005,
+            None,
+            None,
+            true,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_err());
+
+        assert!(check_port_availability(
+            "0.0.0.0",
+            8080,
+            None,
+            None,
+            false,
+            &netsh_rows,
+            &bridges,
+            &win_snap,
+        )
+        .is_ok());
+    }
 }

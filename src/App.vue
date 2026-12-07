@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AutoForwardPolicy, CustomPanelId, ServiceCategory } from './types'
+import type { AutoForwardPolicy, CustomPanelId, PortProxyRule, ServiceCategory } from './types'
 import { useEventListener } from '@vueuse/core'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import AddRuleDialog from './components/AddRuleDialog.vue'
@@ -54,26 +54,43 @@ const isPopover = computed(() =>
 const showAddDialog = ref(false)
 const dialogInitialMode = ref<'manual' | 'policy'>('manual')
 const editingPolicy = ref<AutoForwardPolicy | null>(null)
+const editingRule = ref<PortProxyRule | null>(null)
 
 let cleanupStore: (() => void) | null = null
 let updateCheckTimer: number | null = null
 
 function openAddRule() {
   editingPolicy.value = null
+  editingRule.value = null
   dialogInitialMode.value = 'manual'
   showAddDialog.value = true
 }
 
 function openAddPolicy() {
   editingPolicy.value = null
+  editingRule.value = null
   dialogInitialMode.value = 'policy'
   showAddDialog.value = true
 }
 
 function openEditPolicy(policy: AutoForwardPolicy) {
+  editingRule.value = null
   editingPolicy.value = policy
   dialogInitialMode.value = 'policy'
   showAddDialog.value = true
+}
+
+function openEditRule(rule: PortProxyRule) {
+  editingPolicy.value = null
+  editingRule.value = rule
+  dialogInitialMode.value = 'manual'
+  showAddDialog.value = true
+}
+
+function closeAddDialog() {
+  showAddDialog.value = false
+  editingPolicy.value = null
+  editingRule.value = null
 }
 
 useEventListener(window, 'keydown', (e: KeyboardEvent) => {
@@ -120,6 +137,7 @@ onUnmounted(() => {
           <RulesView
             v-if="store.activeNav.value === 'rules'"
             @open-add-rule="openAddRule"
+            @open-edit-rule="openEditRule"
           />
           <ServicesView
             v-else-if="store.activeNav.value === 'services'"
@@ -149,7 +167,8 @@ onUnmounted(() => {
       :open="showAddDialog"
       :initial-mode="dialogInitialMode"
       :editing-policy="editingPolicy"
-      @close="showAddDialog = false"
+      :editing-rule="editingRule"
+      @close="closeAddDialog"
     />
     <UpdateDialog />
     <ToastContainer />

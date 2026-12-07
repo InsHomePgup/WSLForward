@@ -17,6 +17,7 @@ import type {
   ServiceVisibilityItem,
   SyncRuleTarget,
   SyncSummary,
+  UpdateRulePayload,
   WatcherStatus,
   WslDistroInfo,
 } from '../types'
@@ -375,7 +376,12 @@ export function useForwardStore() {
     })
   }
 
-  async function previewBatchRules(listenAddr: string, listenSpec: string, connectSpec: string): Promise<BatchPreview | null> {
+  async function previewBatchRules(
+    listenAddr: string,
+    listenSpec: string,
+    connectSpec: string,
+    ignoreListenPort?: number,
+  ): Promise<BatchPreview | null> {
     if (!isTauriRuntime())
       return null
     try {
@@ -383,11 +389,105 @@ export function useForwardStore() {
         listenAddr,
         listenSpec,
         connectSpec,
+        ignoreListenPort: ignoreListenPort ?? null,
       })
     }
     catch {
       return null
     }
+  }
+
+  async function updateRule(payload: UpdateRulePayload): Promise<string | null> {
+    let errResult: string | null = null
+    await withBusy('updateRule', async () => {
+      clog(`Updating rule ${payload.old_listen_addr}:${payload.old_listen_port} → ${payload.new_listen_addr}:${payload.new_listen_port} → ${payload.new_connect_addr}:${payload.new_connect_port}`)
+      if (!isTauriRuntime()) {
+        rules.value = rules.value.map((r) => {
+          const match = payload.old_transport === 'loopback_bridge'
+            ? r.transport === 'loopback_bridge' && Number(r.listen_port) === payload.old_listen_port
+            : r.transport === 'netsh' && r.listen_addr === payload.old_listen_addr && Number(r.listen_port) === payload.old_listen_port
+          if (!match)
+            return r
+          return {
+            ...r,
+            listen_addr: payload.old_transport === 'loopback_bridge'
+              ? r.listen_addr
+              : payload.new_listen_addr,
+            listen_port: String(payload.new_listen_port),
+            connect_addr: payload.new_connect_addr,
+            connect_port: String(payload.new_connect_port),
+            firewall_open: payload.allow_lan,
+            avoided_from: null,
+          }
+        })
+        showToast(formatMsg(t.value.toastRuleUpdated, {
+          la: payload.new_listen_addr,
+          lp: payload.new_listen_port,
+          ca: payload.new_connect_addr,
+          cp: payload.new_connect_port,
+        }), 'success')
+        return
+      }
+      try {
+        await invoke('update_rule', { payload })
+        showToast(formatMsg(t.value.toastRuleUpdated, {
+          la: payload.new_listen_addr,
+          lp: payload.new_listen_port,
+          ca: payload.new_connect_addr,
+          cp: payload.new_connect_port,
+        }), 'success')
+        await refresh(false, false)
+      }
+      catch (e) {
+        errResult = String(e)
+        clog(`Update rule failed: ${errResult}`, 'error')
+        showToast(`${t.value.ruleUpdateFailed}: ${errResult}`, 'error')
+      }
+    })
+    return errResult
+  }
+
+  async function updateServiceListenPort(svc: DiscoveredService, newListenPort: number): Promise<string | null> {
+    let errResult: string | null = null
+    await withBusy(`port:${svc.id}`, async () => {
+      clog(`Updating listen port for ${svc.service_name} (${svc.distro}:${svc.connect_port}) → :${newListenPort}`)
+      if (!isTauriRuntime()) {
+        const oldPort = svc.listen_port ?? svc.connect_port
+        services.value = services.value.map(s =>
+          s.id === svc.id
+            ? { ...s, listen_port: newListenPort, avoided_from: null }
+            : s,
+        )
+        rules.value = rules.value.map(r =>
+          Number(r.connect_port) === svc.connect_port && Number(r.listen_port) === oldPort
+            ? {
+                ...r,
+                listen_port: String(newListenPort),
+                avoided_from: null,
+              }
+            : r,
+        )
+        showToast(formatMsg(t.value.toastPortUpdated, { port: newListenPort }), 'success')
+        return
+      }
+      try {
+        await invoke('update_service_listen_port', {
+          distro: svc.distro,
+          connectPort: svc.connect_port,
+          newListenPort,
+          alias: svc.alias,
+          serviceName: svc.service_name,
+        })
+        showToast(formatMsg(t.value.toastPortUpdated, { port: newListenPort }), 'success')
+        await refresh(false, false)
+      }
+      catch (e) {
+        errResult = String(e)
+        clog(`Service listen port update failed: ${errResult}`, 'error')
+        showToast(`${t.value.ruleUpdateFailed}: ${errResult}`, 'error')
+      }
+    })
+    return errResult
   }
 
   async function addRulesBatch(payload: {
@@ -837,6 +937,8 @@ export function useForwardStore() {
     togglePin,
     updatePinnedAlias,
     promoteAutoToManual,
+    updateRule,
+    updateServiceListenPort,
     previewBatchRules,
     addRulesBatch,
     deleteRule,

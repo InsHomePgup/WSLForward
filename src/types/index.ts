@@ -146,6 +146,17 @@ export interface DeleteRuleTarget {
   listen_port: number
 }
 
+export interface UpdateRulePayload {
+  old_listen_addr: string
+  old_listen_port: number
+  old_transport: RuleTransport
+  new_listen_addr: string
+  new_listen_port: number
+  new_connect_addr: string
+  new_connect_port: number
+  allow_lan: boolean
+}
+
 export interface BatchPreview {
   count: number
   pairs: [number, number][]

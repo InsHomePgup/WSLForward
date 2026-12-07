@@ -9,6 +9,7 @@ import M3Switch from './M3Switch.vue'
 
 const emit = defineEmits<{
   (e: 'openAddRule'): void
+  (e: 'openEditRule', rule: PortProxyRule): void
 }>()
 
 type FilterMode = 'all' | 'pinned' | 'active' | 'lan' | 'outdated' | 'auto' | 'manual' | 'conflict'
@@ -669,7 +670,7 @@ function resetFilters() {
               <th class="px-3 py-2.5 whitespace-nowrap">
                 {{ t.colDocker }}
               </th>
-              <th class="px-4 py-2.5 text-right w-32 whitespace-nowrap">
+              <th class="px-4 py-2.5 text-right w-36 whitespace-nowrap">
                 {{ t.colActions }}
               </th>
             </tr>
@@ -831,15 +832,26 @@ function resetFilters() {
                       <span class="text-[11px] text-md-on-surface-variant">—</span>
                     </td>
                     <td class="px-4 py-2.5 text-right" @click.stop>
-                      <button
-                        type="button"
-                        class="m3-icon-btn h-7 w-7 hover:text-md-on-error-container hover:bg-md-error-container"
-                        :title="t.deleteRule"
-                        :disabled="!store.adminStatus.value || store.isBusy(`delete:${ruleKey(rule)}`)"
-                        @click="store.deleteRule(rule)"
-                      >
-                        <span class="i-material-symbols-delete-outline-rounded text-[15px]" />
-                      </button>
+                      <div class="inline-flex gap-1 items-center justify-end">
+                        <button
+                          type="button"
+                          class="m3-icon-btn h-7 w-7"
+                          :title="t.editRule"
+                          :disabled="!store.adminStatus.value"
+                          @click="emit('openEditRule', rule)"
+                        >
+                          <span class="i-material-symbols-edit-rounded text-[15px]" />
+                        </button>
+                        <button
+                          type="button"
+                          class="m3-icon-btn h-7 w-7 hover:text-md-on-error-container hover:bg-md-error-container"
+                          :title="t.deleteRule"
+                          :disabled="!store.adminStatus.value || store.isBusy(`delete:${ruleKey(rule)}`)"
+                          @click="store.deleteRule(rule)"
+                        >
+                          <span class="i-material-symbols-delete-outline-rounded text-[15px]" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 </template>
@@ -1008,6 +1020,16 @@ function resetFilters() {
                 <td class="px-4 py-3 text-right" @click.stop>
                   <div class="inline-flex gap-1 items-center justify-end">
                     <button
+                      type="button"
+                      class="m3-icon-btn h-7 w-7"
+                      :title="t.editRule"
+                      :disabled="!store.adminStatus.value"
+                      @click="emit('openEditRule', row.rule)"
+                    >
+                      <span class="i-material-symbols-edit-rounded text-[15px]" />
+                    </button>
+
+                    <button
                       v-if="row.rule.transport === 'netsh'"
                       type="button"
                       class="m3-icon-btn h-7 w-7"
@@ -1153,6 +1175,15 @@ function resetFilters() {
                     :aria-label="rule.firewall_open ? t.blockLan : t.allowLan"
                     @toggle="store.toggleFirewall(rule)"
                   />
+                  <button
+                    type="button"
+                    class="m3-icon-btn h-6 w-6"
+                    :title="t.editRule"
+                    :disabled="!store.adminStatus.value"
+                    @click="emit('openEditRule', rule)"
+                  >
+                    <span class="i-material-symbols-edit-rounded text-[14px]" />
+                  </button>
                   <button
                     type="button"
                     class="m3-icon-btn h-6 w-6 hover:text-md-on-error-container hover:bg-md-error-container"
@@ -1356,6 +1387,16 @@ function resetFilters() {
             </div>
 
             <div class="flex gap-1 items-center">
+              <button
+                type="button"
+                class="m3-icon-btn h-7 w-7"
+                :title="t.editRule"
+                :disabled="!store.adminStatus.value"
+                @click="emit('openEditRule', row.rule)"
+              >
+                <span class="i-material-symbols-edit-rounded text-[15px]" />
+              </button>
+
               <button
                 v-if="row.rule.transport === 'netsh'"
                 type="button"

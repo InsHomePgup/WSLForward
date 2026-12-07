@@ -21,7 +21,7 @@ use crate::firewall::{close_firewall_ports, open_firewall_ports};
 use crate::netsh::{BatchSummary, SyncRuleTarget, SyncSummary};
 use crate::policy::{AppSettings, AutoForwardPolicy, PinnedRule, PinnedService, ServiceVisibility};
 use crate::port_spec::{expand_port_pairs, parse_port_spec, MAX_BATCH_PORTS};
-use crate::reconciler::{AppState, HubSnapshot, ServiceVisibilityItem};
+use crate::reconciler::{AppState, HubSnapshot, ServiceVisibilityItem, UpdateRulePayload};
 use crate::wsl_watcher::{get_default_wsl_ip, spawn_wsl_watcher};
 
 #[cfg(target_os = "windows")]
@@ -283,19 +283,27 @@ async fn preview_batch_rules(
     listen_addr: String,
     listen_spec: String,
     connect_spec: String,
+    ignore_listen_port: Option<u16>,
 ) -> Result<BatchPreview, String> {
     let pairs = expand_port_pairs(&listen_spec, &connect_spec, MAX_BATCH_PORTS)?;
-    let (netsh_rows, win_snap) = {
+    let (netsh_rows, win_snap, bridges) = {
         let rows = state.cached_netsh.read().await.clone();
         let snap = state.cached_win_net.read().await.clone();
-        (rows, snap)
+        let b = state.bridge.active_bridges().await;
+        (rows, snap, b)
     };
 
-    let existing_ports: HashSet<u16> = netsh_rows
+    let mut existing_ports: HashSet<u16> = netsh_rows
         .iter()
         .filter(|(la, _, _, _)| la == &listen_addr || la == "*" || listen_addr == "*")
         .filter_map(|(_, lp, _, _)| lp.parse::<u16>().ok())
+        .filter(|&p| ignore_listen_port != Some(p))
         .collect();
+    for b in bridges {
+        if ignore_listen_port != Some(b.listen_port) {
+            existing_ports.insert(b.listen_port);
+        }
+    }
 
     let mut existing_conflicts = Vec::new();
     let mut occupied_ports = Vec::new();
@@ -748,6 +756,37 @@ async fn promote_auto_to_manual(
     }
     state.reconcile(&app, true).await;
     Ok(())
+}
+
+#[tauri::command]
+async fn update_rule(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    payload: UpdateRulePayload,
+) -> Result<(), String> {
+    state.update_rule(&app, payload).await
+}
+
+#[tauri::command]
+async fn update_service_listen_port(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    distro: String,
+    connect_port: u16,
+    new_listen_port: u16,
+    alias: Option<String>,
+    service_name: Option<String>,
+) -> Result<(), String> {
+    state
+        .update_service_listen_port(
+            &app,
+            distro,
+            connect_port,
+            new_listen_port,
+            alias,
+            service_name,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -1221,6 +1260,8 @@ pub fn run() {
             toggle_pin_service,
             update_pinned_alias,
             promote_auto_to_manual,
+            update_rule,
+            update_service_listen_port,
             save_policy,
             delete_policy,
             cleanup_idle_rules,

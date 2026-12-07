@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AutoForwardPolicy, BatchPreview, PolicyMatchType, ServiceVisibility } from '../types'
+import type { AutoForwardPolicy, BatchPreview, PolicyMatchType, PortProxyRule, ServiceVisibility } from '../types'
 import { onKeyStroke } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 import { useForwardStore } from '../composables/useForwardStore'
@@ -10,6 +10,7 @@ const props = defineProps<{
   open: boolean
   initialMode?: 'manual' | 'policy'
   editingPolicy?: AutoForwardPolicy | null
+  editingRule?: PortProxyRule | null
 }>()
 
 const emit = defineEmits<{
@@ -47,6 +48,22 @@ const unforwardedWslPorts = computed(() =>
   store.wslPorts.value.filter(p => !store.forwardedConnectPorts.value.has(p)).slice(0, 12),
 )
 
+const isEditingRule = computed(() => Boolean(props.editingRule))
+const isEditingLoopbackBridge = computed(() => props.editingRule?.transport === 'loopback_bridge')
+
+function parseSinglePort(raw: string): number | null {
+  const s = raw.trim()
+  if (!/^\d+$/.test(s))
+    return null
+  const n = Number(s)
+  return Number.isInteger(n) && n >= 1 && n <= 65535
+    ? n
+    : null
+}
+
+const parsedSingleListenPort = computed(() => parseSinglePort(listenPort.value))
+const parsedSingleConnectPort = computed(() => parseSinglePort(connectPort.value))
+
 watch(() => props.open, (isOpen) => {
   if (!isOpen)
     return
@@ -54,13 +71,28 @@ watch(() => props.open, (isOpen) => {
   preview.value = null
   mode.value = props.initialMode ?? 'manual'
 
-  listenAddr.value = '0.0.0.0'
-  listenPort.value = ''
-  connectAddr.value = store.wslIp.value
-  connectPort.value = ''
-  allowLan.value = false
-  conflictMode.value = 'avoid'
-  connectPortManuallySet.value = false
+  if (props.editingRule) {
+    const r = props.editingRule
+    mode.value = 'manual'
+    listenAddr.value = r.transport === 'loopback_bridge'
+      ? 'LAN'
+      : r.listen_addr
+    listenPort.value = r.listen_port
+    connectAddr.value = r.connect_addr
+    connectPort.value = r.connect_port
+    allowLan.value = r.firewall_open || r.transport === 'loopback_bridge'
+    conflictMode.value = 'avoid'
+    connectPortManuallySet.value = true
+  }
+  else {
+    listenAddr.value = '0.0.0.0'
+    listenPort.value = ''
+    connectAddr.value = store.wslIp.value
+    connectPort.value = ''
+    allowLan.value = false
+    conflictMode.value = 'avoid'
+    connectPortManuallySet.value = false
+  }
 
   if (props.editingPolicy) {
     const p = props.editingPolicy
@@ -93,12 +125,13 @@ watch(() => props.open, (isOpen) => {
 })
 
 watch(listenPort, (val) => {
-  if (!connectPortManuallySet.value)
+  if (!props.editingRule && !connectPortManuallySet.value)
     connectPort.value = val
 })
 
 watch(connectPort, (val) => {
-  connectPortManuallySet.value = val !== listenPort.value
+  if (!props.editingRule)
+    connectPortManuallySet.value = val !== listenPort.value
 })
 
 let previewTimer: number | null = null
@@ -114,6 +147,28 @@ watch([
   }
   if (previewTimer)
     window.clearTimeout(previewTimer)
+
+  if (props.editingRule) {
+    const newLp = parsedSingleListenPort.value
+    const newCp = parsedSingleConnectPort.value
+    if (newLp === null || newCp === null) {
+      preview.value = null
+      return
+    }
+    const la = isEditingLoopbackBridge.value
+      ? '0.0.0.0'
+      : listenAddr.value.trim()
+    const origLp = Number(props.editingRule.listen_port)
+    if (newLp === origLp && (isEditingLoopbackBridge.value || la === props.editingRule.listen_addr)) {
+      preview.value = null
+      return
+    }
+    previewTimer = window.setTimeout(async () => {
+      preview.value = await store.previewBatchRules(la, String(newLp), String(newCp), origLp)
+    }, 150)
+    return
+  }
+
   const lp = listenPort.value.trim()
   if (!lp) {
     preview.value = null
@@ -125,7 +180,7 @@ watch([
 })
 
 onKeyStroke('Escape', () => {
-  if (props.open && !store.isBusy('addRule') && !store.isBusy('savePolicy'))
+  if (props.open && !store.isBusy('addRule') && !store.isBusy('updateRule') && !store.isBusy('savePolicy'))
     emit('close')
 })
 
@@ -174,6 +229,35 @@ async function handleSubmit() {
   const ca = connectAddr.value.trim()
   const cp = connectPort.value.trim()
 
+  if (props.editingRule) {
+    const r = props.editingRule
+    const newLp = parsedSingleListenPort.value
+    const newCp = parsedSingleConnectPort.value
+    if (newLp === null || newCp === null) {
+      formError.value = t.value.singlePortError
+      return
+    }
+    if (!isEditingLoopbackBridge.value && (!la || !ca)) {
+      formError.value = `${t.value.missing}: ${[!la && t.value.fieldListenAddr, !ca && t.value.fieldConnectAddr].filter(Boolean).join(', ')}`
+      return
+    }
+    const err = await store.updateRule({
+      old_listen_addr: r.listen_addr,
+      old_listen_port: Number(r.listen_port),
+      old_transport: r.transport,
+      new_listen_addr: isEditingLoopbackBridge.value ? 'LAN' : la,
+      new_listen_port: newLp,
+      new_connect_addr: isEditingLoopbackBridge.value ? '127.0.0.1' : ca,
+      new_connect_port: newCp,
+      allow_lan: isEditingLoopbackBridge.value ? true : allowLan.value,
+    })
+    if (err)
+      formError.value = err
+    else
+      emit('close')
+    return
+  }
+
   if (!la || !lp || !ca) {
     formError.value = `${t.value.missing}: ${[!la && t.value.fieldListenAddr, !lp && t.value.fieldListenPort, !ca && t.value.fieldConnectAddr].filter(Boolean).join(', ')}`
     return
@@ -217,16 +301,16 @@ async function handleSubmit() {
       <div
         v-if="open"
         class="p-4 bg-black/45 flex items-center inset-0 justify-center fixed z-50 backdrop-blur-[2px]"
-        @click.self="!store.isBusy('addRule') && !store.isBusy('savePolicy') && emit('close')"
+        @click.self="!store.isBusy('addRule') && !store.isBusy('updateRule') && !store.isBusy('savePolicy') && emit('close')"
       >
         <div class="p-6 border border-md-outline-variant/60 rounded-[28px] bg-md-surface-lowest flex flex-col gap-4 max-h-[90vh] max-w-lg w-full shadow-2xl overflow-y-auto">
           <div class="flex gap-3 items-start justify-between">
             <div>
               <h2 class="text-[18px] text-md-on-surface font-semibold m-0">
-                {{ t.addRuleTitle }}
+                {{ isEditingRule ? t.editRuleTitle : t.addRuleTitle }}
               </h2>
               <p class="text-[12px] text-md-on-surface-variant m-0 mt-1">
-                {{ t.addRuleSubtitle }}
+                {{ isEditingRule ? t.editRuleSubtitle : t.addRuleSubtitle }}
               </p>
             </div>
             <button
@@ -238,7 +322,7 @@ async function handleSubmit() {
             </button>
           </div>
 
-          <div v-if="!editingPolicy" class="p-1 rounded-full bg-md-surface-low grid grid-cols-2">
+          <div v-if="!editingPolicy && !editingRule" class="p-1 rounded-full bg-md-surface-low grid grid-cols-2">
             <button
               type="button"
               class="text-[12px] font-semibold py-1.5 rounded-full cursor-pointer transition-all"
@@ -258,12 +342,37 @@ async function handleSubmit() {
           </div>
 
           <div v-if="mode === 'manual'" class="flex flex-col gap-3.5">
+            <div
+              v-if="editingRule && editingRule.avoided_from !== null"
+              class="text-[12px] text-md-on-warning-container px-3 py-2 rounded-2xl bg-md-warning-container/75 flex gap-2 items-center justify-between"
+            >
+              <div class="flex gap-2 items-center">
+                <span class="i-material-symbols-info-outline-rounded text-[16px] shrink-0" />
+                <span>{{ formatMsg(t.avoidedEditHint, { from: editingRule.avoided_from }) }}</span>
+              </div>
+              <button
+                type="button"
+                class="text-[11px] text-md-on-surface font-semibold px-2.5 py-0.5 rounded-full bg-md-surface-lowest shrink-0 cursor-pointer hover:brightness-97"
+                @click="listenPort = String(editingRule.avoided_from)"
+              >
+                {{ formatMsg(t.tryOriginalPort, { port: editingRule.avoided_from }) }}
+              </button>
+            </div>
+
+            <div
+              v-if="isEditingLoopbackBridge"
+              class="text-[12px] text-md-on-tertiary-container px-3 py-2 rounded-2xl bg-md-tertiary-container/60 flex gap-2 items-center"
+            >
+              <span class="i-material-symbols-info-outline-rounded text-[16px] shrink-0" />
+              <span>{{ t.loopbackBridgeEditHint }}</span>
+            </div>
+
             <div class="p-3.5 rounded-2xl bg-md-surface-low flex flex-col gap-2">
               <div class="flex items-center justify-between">
                 <span class="text-[11px] text-md-on-surface-variant tracking-wide font-semibold uppercase">
                   {{ t.listenSection }}
                 </span>
-                <div class="flex gap-1 items-center">
+                <div v-if="!isEditingLoopbackBridge" class="flex gap-1 items-center">
                   <button
                     v-for="addr in ['0.0.0.0', '127.0.0.1']"
                     :key="addr"
@@ -283,7 +392,8 @@ async function handleSubmit() {
                 <input
                   v-model="listenAddr"
                   :placeholder="t.listenAddrPlaceholder"
-                  class="m3-input font-mono col-span-1"
+                  :disabled="isEditingLoopbackBridge"
+                  class="m3-input font-mono col-span-1 disabled:opacity-60"
                 >
                 <input
                   v-model="listenPort"
@@ -300,7 +410,7 @@ async function handleSubmit() {
                   {{ t.connectSection }}
                 </span>
                 <button
-                  v-if="store.wslIp.value"
+                  v-if="store.wslIp.value && !isEditingLoopbackBridge"
                   type="button"
                   class="text-[10px] text-md-on-primary-container font-semibold px-2.5 py-0.5 rounded-full bg-md-primary-container cursor-pointer hover:brightness-97"
                   @click="connectAddr = store.wslIp.value"
@@ -313,18 +423,20 @@ async function handleSubmit() {
                 <input
                   v-model="connectAddr"
                   :placeholder="t.connectAddrPlaceholder"
-                  class="m3-input font-mono col-span-1"
+                  :disabled="isEditingLoopbackBridge"
+                  class="m3-input font-mono col-span-1 disabled:opacity-60"
                 >
                 <input
                   v-model="connectPort"
                   :placeholder="t.connectPortPlaceholder"
-                  class="m3-input font-mono col-span-2"
+                  :disabled="isEditingLoopbackBridge"
+                  class="m3-input font-mono col-span-2 disabled:opacity-60"
                   @keyup.enter="handleSubmit"
                 >
               </div>
             </div>
 
-            <div v-if="unforwardedWslPorts.length > 0" class="flex flex-col gap-1.5">
+            <div v-if="!isEditingRule && unforwardedWslPorts.length > 0" class="flex flex-col gap-1.5">
               <span class="text-[11px] text-md-on-surface-variant font-medium">
                 {{ t.quickPickWslPorts }}
               </span>
@@ -341,7 +453,28 @@ async function handleSubmit() {
               </div>
             </div>
 
-            <div v-if="preview" class="text-[12px] p-3 rounded-2xl bg-md-primary-container/35 flex flex-col gap-1.5">
+            <div
+              v-if="isEditingRule && preview && parsedSingleListenPort !== null"
+              class="text-[12px] p-3 rounded-2xl flex flex-col gap-1"
+              :class="(preview.existing_conflicts.length > 0 || preview.occupied_ports.length > 0 || preview.excluded_ports.length > 0)
+                ? 'bg-md-warning-container/75 text-md-on-warning-container'
+                : 'bg-md-success-container/75 text-md-on-success-container'"
+            >
+              <span v-if="preview.existing_conflicts.length > 0" class="font-semibold">
+                {{ formatMsg(t.portConflictRule, { port: parsedSingleListenPort }) }}
+              </span>
+              <span v-else-if="preview.occupied_ports.length > 0" class="font-semibold">
+                {{ formatMsg(t.portConflictPid, { port: parsedSingleListenPort, pid: preview.occupied_ports[0][1] }) }}
+              </span>
+              <span v-else-if="preview.excluded_ports.length > 0" class="font-semibold">
+                {{ formatMsg(t.portConflictExcluded, { port: parsedSingleListenPort }) }}
+              </span>
+              <span v-else class="font-semibold">
+                {{ formatMsg(t.portAvailable, { port: parsedSingleListenPort }) }}
+              </span>
+            </div>
+
+            <div v-else-if="!isEditingRule && preview" class="text-[12px] p-3 rounded-2xl bg-md-primary-container/35 flex flex-col gap-1.5">
               <div class="text-md-on-primary-container font-semibold">
                 {{ formatMsg(t.previewSummary, { n: preview.count }) }}
               </div>
@@ -383,7 +516,7 @@ async function handleSubmit() {
 
             <div class="px-3.5 py-2.5 border border-md-outline-variant/60 rounded-2xl flex items-center justify-between">
               <span class="text-[12px] text-md-on-surface font-medium">{{ t.allowLanOnCreate }}</span>
-              <M3Switch v-model="allowLan" :aria-label="t.allowLanOnCreate" />
+              <M3Switch v-model="allowLan" :disabled="isEditingLoopbackBridge" :aria-label="t.allowLanOnCreate" />
             </div>
           </div>
 
@@ -499,14 +632,14 @@ async function handleSubmit() {
             <button
               type="button"
               class="m3-btn-filled"
-              :disabled="store.isBusy('addRule') || store.isBusy('savePolicy')"
+              :disabled="store.isBusy('addRule') || store.isBusy('updateRule') || store.isBusy('savePolicy')"
               @click="handleSubmit"
             >
               <span
-                v-if="store.isBusy('addRule') || store.isBusy('savePolicy')"
+                v-if="store.isBusy('addRule') || store.isBusy('updateRule') || store.isBusy('savePolicy')"
                 class="i-material-symbols-progress-activity text-[15px] animate-spin"
               />
-              <span>{{ mode === 'policy' ? t.savePolicyBtn : t.createRule }}</span>
+              <span>{{ mode === 'policy' ? t.savePolicyBtn : isEditingRule ? t.saveRuleBtn : t.createRule }}</span>
             </button>
           </div>
         </div>
