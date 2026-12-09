@@ -770,6 +770,40 @@ async function confirmEmergencyStop() {
                   >
                     {{ formatMsg(t.avoidedFrom, { from: svc.avoided_from, to: svc.listen_port ?? svc.connect_port }) }}
                   </button>
+                  <button
+                    v-if="svc.avoided_from !== null && svc.avoided_reason === 'excluded_range'"
+                    type="button"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container inline-flex gap-1 cursor-pointer items-center hover:brightness-95"
+                    :title="t.inspectExcludedRange"
+                    @click.stop="store.inspectWindowsExcludedPort(svc.avoided_from)"
+                  >
+                    <span>{{ formatMsg(t.avoidedByExcludedLabel, { port: svc.avoided_from }) }}</span>
+                    <span class="i-material-symbols-open-in-new-rounded text-[11px]" />
+                  </button>
+                  <span
+                    v-else-if="svc.avoided_from !== null && svc.avoided_reason === 'reserved_by_rule'"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container/75"
+                  >
+                    {{ formatMsg(t.avoidedByRuleLabel, { port: svc.avoided_from }) }}
+                  </span>
+                  <button
+                    v-else-if="svc.avoided_from !== null && (svc.avoided_by_process || svc.avoided_by_pid !== null)"
+                    type="button"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container inline-flex gap-1 cursor-pointer items-center hover:brightness-95"
+                    :title="t.inspectOccupier"
+                    @click.stop="store.inspectWindowsPort(svc.avoided_from)"
+                  >
+                    <span>
+                      {{
+                        svc.avoided_by_process && svc.avoided_by_pid !== null
+                          ? formatMsg(t.avoidedByProcessPidLabel, { port: svc.avoided_from, name: svc.avoided_by_process, pid: svc.avoided_by_pid })
+                          : svc.avoided_by_process
+                            ? formatMsg(t.avoidedByProcessLabel, { port: svc.avoided_from, name: svc.avoided_by_process })
+                            : formatMsg(t.conflictPidLabel, { pid: svc.avoided_by_pid! })
+                      }}
+                    </span>
+                    <span class="i-material-symbols-open-in-new-rounded text-[11px]" />
+                  </button>
                 </div>
               </td>
 
@@ -794,12 +828,22 @@ async function confirmEmergencyStop() {
                   >
                     {{ formatMsg(t.graceCountdown, { s: svc.pending_remove_in_secs }) }}
                   </span>
-                  <span
+                  <button
                     v-if="svc.win_state === 'port_conflict'"
-                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container"
+                    type="button"
+                    class="text-[10px] text-md-on-warning-container font-medium px-1.5 py-0.5 rounded-md bg-md-warning-container inline-flex gap-1 cursor-pointer items-center hover:brightness-95"
+                    :title="t.inspectOccupier"
+                    @click.stop="store.inspectWindowsPort(svc.listen_port ?? svc.connect_port)"
                   >
-                    PID {{ svc.conflict_pid }}
-                  </span>
+                    <span>
+                      {{
+                        svc.conflict_process && svc.conflict_pid !== null
+                          ? `${svc.conflict_process} · PID ${svc.conflict_pid}`
+                          : `PID ${svc.conflict_pid}`
+                      }}
+                    </span>
+                    <span class="i-material-symbols-open-in-new-rounded text-[11px]" />
+                  </button>
                 </div>
               </td>
 
@@ -1103,13 +1147,44 @@ async function confirmEmergencyStop() {
               </div>
 
               <div
-                v-if="svc.win_state === 'port_conflict' || svc.in_excluded_range || (svc.wsl_bind === 'loopback' && svc.wsl_live && !svc.localhost_forwarded)"
-                class="text-[11px] text-md-on-warning-container px-2.5 py-1.5 rounded-lg bg-md-warning-container/80 flex gap-1.5 cursor-default select-none items-center"
+                v-if="svc.win_state === 'port_conflict' || svc.in_excluded_range || svc.avoided_from !== null || (svc.wsl_bind === 'loopback' && svc.wsl_live && !svc.localhost_forwarded)"
+                class="text-[11px] text-md-on-warning-container px-2.5 py-1.5 rounded-lg bg-md-warning-container/80 flex gap-1.5 cursor-default select-none items-center justify-between"
               >
-                <span class="i-material-symbols-warning-rounded text-[14px] shrink-0" />
-                <span v-if="svc.conflict_pid !== null">{{ formatMsg(t.conflictPidLabel, { pid: svc.conflict_pid }) }}</span>
-                <span v-else-if="svc.in_excluded_range">{{ t.excludedRangeLabel }}</span>
-                <span v-else>{{ t.localhostDisabledHint }}</span>
+                <div class="flex gap-1.5 min-w-0 items-center">
+                  <span class="i-material-symbols-warning-rounded text-[14px] shrink-0" />
+                  <span v-if="svc.conflict_pid !== null" class="truncate">
+                    {{
+                      svc.conflict_process
+                        ? formatMsg(t.conflictProcessPidLabel, { name: svc.conflict_process, pid: svc.conflict_pid })
+                        : formatMsg(t.conflictPidLabel, { pid: svc.conflict_pid })
+                    }}
+                  </span>
+                  <span v-else-if="svc.in_excluded_range">{{ t.excludedRangeLabel }}</span>
+                  <span v-else-if="svc.avoided_from !== null && svc.avoided_reason === 'excluded_range'" class="truncate">
+                    {{ formatMsg(t.avoidedByExcludedLabel, { port: svc.avoided_from }) }}
+                  </span>
+                  <span v-else-if="svc.avoided_from !== null && svc.avoided_reason === 'reserved_by_rule'" class="truncate">
+                    {{ formatMsg(t.avoidedByRuleLabel, { port: svc.avoided_from }) }}
+                  </span>
+                  <span v-else-if="svc.avoided_from !== null && (svc.avoided_by_process || svc.avoided_by_pid !== null)" class="truncate">
+                    {{
+                      svc.avoided_by_process && svc.avoided_by_pid !== null
+                        ? formatMsg(t.avoidedByProcessPidLabel, { port: svc.avoided_from, name: svc.avoided_by_process, pid: svc.avoided_by_pid })
+                        : svc.avoided_by_process
+                          ? formatMsg(t.avoidedByProcessLabel, { port: svc.avoided_from, name: svc.avoided_by_process })
+                          : formatMsg(t.conflictPidLabel, { pid: svc.avoided_by_pid! })
+                    }}
+                  </span>
+                  <span v-else>{{ t.localhostDisabledHint }}</span>
+                </div>
+                <button
+                  v-if="svc.conflict_pid !== null || (svc.avoided_from !== null && (svc.avoided_by_pid !== null || svc.avoided_reason === 'excluded_range'))"
+                  type="button"
+                  class="text-[10px] text-md-on-surface font-semibold px-2 py-0.5 rounded-full bg-md-surface-lowest shrink-0 cursor-pointer hover:brightness-97"
+                  @click.stop="svc.conflict_pid !== null ? store.inspectWindowsPort(svc.listen_port ?? svc.connect_port) : svc.avoided_reason === 'excluded_range' ? store.inspectWindowsExcludedPort(svc.avoided_from!) : store.inspectWindowsPort(svc.avoided_from!)"
+                >
+                  {{ svc.avoided_reason === 'excluded_range' && svc.conflict_pid === null ? t.inspectExcludedRange : t.inspectOccupier }}
+                </button>
               </div>
             </div>
 

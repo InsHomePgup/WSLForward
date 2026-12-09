@@ -45,11 +45,19 @@ pub struct DeleteRuleTarget {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct OccupiedPortDetail {
+    pub port: u16,
+    pub pid: u32,
+    pub process_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BatchPreview {
     pub count: usize,
     pub pairs: Vec<(u16, u16)>,
     pub existing_conflicts: Vec<u16>,
     pub occupied_ports: Vec<(u16, u32)>,
+    pub occupied_details: Vec<OccupiedPortDetail>,
     pub excluded_ports: Vec<u16>,
 }
 
@@ -307,6 +315,7 @@ async fn preview_batch_rules(
 
     let mut existing_conflicts = Vec::new();
     let mut occupied_ports = Vec::new();
+    let mut occupied_details = Vec::new();
     let mut excluded_ports = Vec::new();
 
     for &(lp, _) in &pairs {
@@ -315,6 +324,11 @@ async fn preview_batch_rules(
         }
         if let Some(pid) = win_snap.is_port_occupied_by_other(lp) {
             occupied_ports.push((lp, pid));
+            occupied_details.push(OccupiedPortDetail {
+                port: lp,
+                pid,
+                process_name: win_snap.process_display_label(pid),
+            });
         }
         if win_snap.is_in_excluded_range(lp) {
             excluded_ports.push(lp);
@@ -326,6 +340,7 @@ async fn preview_batch_rules(
         pairs,
         existing_conflicts,
         occupied_ports,
+        occupied_details,
         excluded_ports,
     })
 }
@@ -925,6 +940,30 @@ async fn quit_app(state: State<'_, Arc<AppState>>, app: AppHandle) -> Result<(),
 }
 
 #[tauri::command]
+async fn terminate_windows_process(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    pid: u32,
+    reclaim_port: Option<u16>,
+) -> Result<(), String> {
+    state
+        .terminate_windows_process(&app, pid, reclaim_port)
+        .await
+}
+
+#[tauri::command]
+async fn stop_windows_service(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+    service_name: String,
+    reclaim_port: Option<u16>,
+) -> Result<(), String> {
+    state
+        .stop_windows_service(&app, service_name, reclaim_port)
+        .await
+}
+
+#[tauri::command]
 async fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     release_single_instance_handle();
@@ -1270,6 +1309,8 @@ pub fn run() {
             hide_popover_cmd,
             prepare_for_update,
             quit_app,
+            terminate_windows_process,
+            stop_windows_service,
             restart_as_admin,
         ])
         .run(tauri::generate_context!())

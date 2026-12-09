@@ -36,6 +36,15 @@ const navItems = computed<{
     badge: store.services.value.length,
   },
   {
+    id: 'win_ports',
+    label: t.value.navWinPorts,
+    icon: 'i-material-symbols-desktop-windows-rounded',
+    badge: store.winConflictPortsCount.value > 0
+      ? store.winConflictPortsCount.value
+      : store.winOtherPortsCount.value,
+    badgeDanger: store.winConflictPortsCount.value > 0,
+  },
+  {
     id: 'policies',
     label: t.value.navPolicies,
     icon: 'i-material-symbols-auto-awesome-rounded',

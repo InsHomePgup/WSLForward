@@ -19,6 +19,7 @@ import type {
   SyncSummary,
   UpdateRulePayload,
   WatcherStatus,
+  WinOccupiedPort,
   WslDistroInfo,
 } from '../types'
 import { invoke } from '@tauri-apps/api/core'
@@ -85,6 +86,7 @@ const watcherStatus = ref<WatcherStatus>('sleeping')
 const lanIps = ref<string[]>([])
 const excludedRanges = ref<[number, number][]>([])
 const wslPorts = ref<number[]>([])
+const winPorts = ref<WinOccupiedPort[]>([])
 const dataErrors = ref<string[]>([])
 const debugLog = ref<string[]>([])
 
@@ -97,6 +99,9 @@ const busyKeys = ref<Set<string>>(new Set())
 const activeNav = ref<NavTab>('rules')
 const enabledCustomPanels = ref<CustomPanelId[]>(loadCustomPanels())
 const rulesSearchQuery = ref('')
+const winPortsSearchQuery = ref('')
+const winPortsShowExcluded = ref(false)
+const winHighlightedExcludedPort = ref<number | null>(null)
 const emergencyConfirmOpen = ref(false)
 
 let unlistenPortProxy: (() => void) | null = null
@@ -175,6 +180,14 @@ export function useForwardStore() {
 
   const errorCount = computed(() => consoleLogs.value.filter(l => l.level === 'error').length)
 
+  const winOtherPortsCount = computed(() =>
+    winPorts.value.filter(p => p.owner_kind !== 'self_forwarder' && p.owner_kind !== 'wsl_relay').length,
+  )
+
+  const winConflictPortsCount = computed(() =>
+    winPorts.value.filter(p => p.conflicts_with_wsl).length,
+  )
+
   function applySnapshot(data: HubSnapshot) {
     services.value = data.services
     rules.value = data.rules
@@ -187,6 +200,7 @@ export function useForwardStore() {
     lanIps.value = data.lan_ips
     excludedRanges.value = data.excluded_ranges
     wslPorts.value = data.wsl_ports
+    winPorts.value = data.win_ports ?? []
     dataErrors.value = data.errors
     debugLog.value = data.debug_log
 
@@ -840,6 +854,135 @@ export function useForwardStore() {
       await invoke('quit_app')
   }
 
+  function inspectWindowsPort(port: number) {
+    winPortsSearchQuery.value = String(port)
+    winHighlightedExcludedPort.value = null
+    activeNav.value = 'win_ports'
+  }
+
+  function inspectWindowsExcludedPort(port: number) {
+    winPortsSearchQuery.value = ''
+    winPortsShowExcluded.value = true
+    winHighlightedExcludedPort.value = port
+    activeNav.value = 'win_ports'
+  }
+
+  async function terminateWindowsProcess(pid: number, port: number, reclaim: boolean): Promise<boolean> {
+    let ok = false
+    await withBusy(`winKill:${pid}`, async () => {
+      clog(`Terminating Windows PID ${pid} (port :${port}, reclaim=${reclaim})`)
+      if (!isTauriRuntime()) {
+        winPorts.value = winPorts.value.filter(p => p.pid !== pid)
+        if (reclaim) {
+          rules.value = rules.value.map(r =>
+            r.avoided_from === port
+              ? {
+                  ...r,
+                  listen_port: String(port),
+                  avoided_from: null,
+                  avoided_by_pid: null,
+                  avoided_by_process: null,
+                }
+              : r,
+          )
+          services.value = services.value.map(s =>
+            s.avoided_from === port
+              ? {
+                  ...s,
+                  listen_port: port,
+                  avoided_from: null,
+                  avoided_by_pid: null,
+                  avoided_by_process: null,
+                }
+              : s,
+          )
+        }
+        showToast(
+          formatMsg(reclaim ? t.value.toastPortReclaimed : t.value.toastProcessTerminated, { pid, port }),
+          'success',
+        )
+        ok = true
+        return
+      }
+      try {
+        await invoke('terminate_windows_process', {
+          pid,
+          reclaimPort: reclaim ? port : null,
+        })
+        showToast(
+          formatMsg(reclaim ? t.value.toastPortReclaimed : t.value.toastProcessTerminated, { pid, port }),
+          'success',
+        )
+        await refresh(false, false)
+        ok = true
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Terminate Windows PID ${pid} failed: ${msg}`, 'error')
+        showToast(`${t.value.winActionFailed}: ${msg}`, 'error')
+      }
+    })
+    return ok
+  }
+
+  async function stopWindowsService(serviceName: string, port: number, reclaim: boolean): Promise<boolean> {
+    let ok = false
+    await withBusy(`winStopSvc:${serviceName}`, async () => {
+      clog(`Stopping Windows service "${serviceName}" (port :${port}, reclaim=${reclaim})`)
+      if (!isTauriRuntime()) {
+        winPorts.value = winPorts.value.filter(p => !p.services.some(s => s.name === serviceName))
+        if (reclaim) {
+          rules.value = rules.value.map(r =>
+            r.avoided_from === port
+              ? {
+                  ...r,
+                  listen_port: String(port),
+                  avoided_from: null,
+                  avoided_by_pid: null,
+                  avoided_by_process: null,
+                }
+              : r,
+          )
+          services.value = services.value.map(s =>
+            s.avoided_from === port
+              ? {
+                  ...s,
+                  listen_port: port,
+                  avoided_from: null,
+                  avoided_by_pid: null,
+                  avoided_by_process: null,
+                }
+              : s,
+          )
+        }
+        showToast(
+          formatMsg(reclaim ? t.value.toastPortReclaimed : t.value.toastServiceStopped, { name: serviceName, port }),
+          'success',
+        )
+        ok = true
+        return
+      }
+      try {
+        await invoke('stop_windows_service', {
+          serviceName,
+          reclaimPort: reclaim ? port : null,
+        })
+        showToast(
+          formatMsg(reclaim ? t.value.toastPortReclaimed : t.value.toastServiceStopped, { name: serviceName, port }),
+          'success',
+        )
+        await refresh(false, false)
+        ok = true
+      }
+      catch (e) {
+        const msg = String(e)
+        clog(`Stop Windows service "${serviceName}" failed: ${msg}`, 'error')
+        showToast(`${t.value.winActionFailed}: ${msg}`, 'error')
+      }
+    })
+    return ok
+  }
+
   async function restartAsAdmin() {
     await withBusy('restartAsAdmin', async () => {
       try {
@@ -880,7 +1023,7 @@ export function useForwardStore() {
         adminStatus.value = true
         enabledCustomPanels.value = ['vite', 'docker']
         const demoTab = getDemoParam('tab')
-        if (demoTab === 'rules' || demoTab === 'services' || demoTab === 'policies' || demoTab === 'console' || demoTab === 'settings')
+        if (demoTab === 'rules' || demoTab === 'services' || demoTab === 'win_ports' || demoTab === 'policies' || demoTab === 'console' || demoTab === 'settings')
           activeNav.value = demoTab
         lastUpdated.value = '14:30:00'
       }
@@ -911,6 +1054,7 @@ export function useForwardStore() {
     lanIps,
     excludedRanges,
     wslPorts,
+    winPorts,
     dataErrors,
     debugLog,
     wslIp,
@@ -920,11 +1064,16 @@ export function useForwardStore() {
     activeNav,
     enabledCustomPanels,
     rulesSearchQuery,
+    winPortsSearchQuery,
+    winPortsShowExcluded,
+    winHighlightedExcludedPort,
     emergencyConfirmOpen,
     outdatedRules,
     idleRules,
     forwardedConnectPorts,
     errorCount,
+    winOtherPortsCount,
+    winConflictPortsCount,
     isBusy,
     toggleCustomPanel,
     clog,
@@ -960,6 +1109,10 @@ export function useForwardStore() {
     showMainWindow,
     hidePopover,
     quitApp,
+    inspectWindowsPort,
+    inspectWindowsExcludedPort,
+    terminateWindowsProcess,
+    stopWindowsService,
     restartAsAdmin,
     init,
   }

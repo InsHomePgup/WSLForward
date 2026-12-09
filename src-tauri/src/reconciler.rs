@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +20,11 @@ use crate::policy::{
     PolicyMatchType, PolicyStore, RuleSource, RuleTransport, ServiceVisibility,
 };
 use crate::port_spec::{format_compact_port_spec, parse_port_spec, subtract_port_sets};
-use crate::win_net::{collect_win_net_snapshot, WinNetSnapshot, WinPortState};
+use crate::win_net::{
+    can_terminate_process, collect_win_net_snapshot, stop_windows_service,
+    terminate_windows_process, WinNetSnapshot, WinPortOwnerKind, WinPortState, WinProcessInfo,
+    WinServiceInfo,
+};
 use crate::wsl_watcher::{
     classify_service_category, scan_running_distros, ServiceCategory, WatcherStatus,
     WslBindScope, WslDistroInfo, WslScanResult,
@@ -51,8 +55,12 @@ pub struct PortProxyRule {
     pub wsl_bind: String,
     pub win_state: String,
     pub conflict_pid: Option<u32>,
+    pub conflict_process: Option<String>,
     pub in_excluded_range: bool,
     pub avoided_from: Option<u16>,
+    pub avoided_by_pid: Option<u32>,
+    pub avoided_by_process: Option<String>,
+    pub avoided_reason: Option<String>,
     pub pending_remove_in_secs: Option<u64>,
     pub pinned: bool,
 }
@@ -102,12 +110,35 @@ pub struct DiscoveredService {
     pub transport: Option<RuleTransport>,
     pub win_state: String,
     pub conflict_pid: Option<u32>,
+    pub conflict_process: Option<String>,
     pub in_excluded_range: bool,
     pub avoided_from: Option<u16>,
+    pub avoided_by_pid: Option<u32>,
+    pub avoided_by_process: Option<String>,
+    pub avoided_reason: Option<String>,
     pub pinned: bool,
     pub pinned_id: Option<String>,
     pub pending_remove_in_secs: Option<u64>,
     pub localhost_forwarded: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct WinOccupiedPort {
+    pub id: String,
+    pub port: u16,
+    pub listen_addrs: Vec<String>,
+    pub has_ipv4: bool,
+    pub has_ipv6: bool,
+    pub pid: u32,
+    pub process_name: String,
+    pub exe_path: Option<String>,
+    pub services: Vec<WinServiceInfo>,
+    pub owner_kind: WinPortOwnerKind,
+    pub conflicts_with_wsl: bool,
+    pub conflict_wsl_services: Vec<String>,
+    pub is_avoided_port: bool,
+    pub can_terminate: bool,
+    pub can_stop_service: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -123,6 +154,7 @@ pub struct HubSnapshot {
     pub lan_ips: Vec<String>,
     pub excluded_ranges: Vec<(u16, u16)>,
     pub wsl_ports: Vec<u16>,
+    pub win_ports: Vec<WinOccupiedPort>,
     pub errors: Vec<String>,
     pub debug_log: Vec<String>,
 }
@@ -179,6 +211,27 @@ fn should_reuse_managed_port(
     preferred_listen: u16,
 ) -> bool {
     prev_listen == preferred_listen || prev_avoided_from == Some(preferred_listen)
+}
+
+pub fn is_preferred_port_free(
+    win_snap: &WinNetSnapshot,
+    port: u16,
+    reserved: &HashSet<u16>,
+) -> bool {
+    port > 0
+        && !reserved.contains(&port)
+        && !win_snap.is_in_excluded_range(port)
+        && win_snap.is_port_occupied_by_other(port).is_none()
+}
+
+pub fn compute_avoided_reason(win_snap: &WinNetSnapshot, orig_port: u16) -> String {
+    if win_snap.is_in_excluded_range(orig_port) {
+        "excluded_range".to_string()
+    } else if win_snap.is_port_occupied_by_other(orig_port).is_some() {
+        "occupied".to_string()
+    } else {
+        "reserved_by_rule".to_string()
+    }
 }
 
 fn validate_listen_addr(addr: &str) -> Result<String, String> {
@@ -267,6 +320,11 @@ fn check_port_availability(
             ));
         }
         if let Some(pid) = win_snap.is_port_occupied_by_other(target_port) {
+            if let Some(label) = win_snap.process_display_label(pid) {
+                return Err(format!(
+                    "Port {target_port} is occupied by {label} (PID {pid})"
+                ));
+            }
             return Err(format!("Port {target_port} is occupied by PID {pid}"));
         }
     }
@@ -802,7 +860,18 @@ impl AppState {
                             && !reserved_listen_ports.contains(&prev.listen_port)
                     });
                     let (chosen_port, avoided_from) = if let Some(prev) = existing_bridge_prev {
-                        (prev.listen_port, prev.avoided_from)
+                        if prev.avoided_from == Some(act.preferred_listen)
+                            && is_preferred_port_free(
+                                &win_snap,
+                                act.preferred_listen,
+                                &reserved_listen_ports,
+                            )
+                        {
+                            to_stop_bridges.push(prev.listen_port);
+                            (act.preferred_listen, None)
+                        } else {
+                            (prev.listen_port, prev.avoided_from)
+                        }
                     } else if win_snap.is_port_occupied_by_other(act.preferred_listen).is_some()
                         || win_snap.is_in_excluded_range(act.preferred_listen)
                         || reserved_listen_ports.contains(&act.preferred_listen)
@@ -884,22 +953,34 @@ impl AppState {
                         act.preferred_listen,
                     )
             }) {
-                let conflict = win_snap.is_port_occupied_by_other(prev.listen_port);
-                let excluded = win_snap.is_in_excluded_range(prev.listen_port);
-                if conflict.is_some() || excluded {
-                    if act.auto_avoid {
-                        if let Some(alt) = win_snap.find_free_port(act.preferred_listen, &reserved_listen_ports) {
-                            to_delete_netsh.push((prev.listen_addr.clone(), prev.listen_port));
-                            (alt, if alt != act.preferred_listen { Some(act.preferred_listen) } else { None })
+                if prev.avoided_from == Some(act.preferred_listen)
+                    && is_preferred_port_free(
+                        &win_snap,
+                        act.preferred_listen,
+                        &reserved_listen_ports,
+                    )
+                {
+                    to_delete_netsh.push((prev.listen_addr.clone(), prev.listen_port));
+                    to_close_fw_ports.push(prev.listen_port);
+                    (act.preferred_listen, None)
+                } else {
+                    let conflict = win_snap.is_port_occupied_by_other(prev.listen_port);
+                    let excluded = win_snap.is_in_excluded_range(prev.listen_port);
+                    if conflict.is_some() || excluded {
+                        if act.auto_avoid {
+                            if let Some(alt) = win_snap.find_free_port(act.preferred_listen, &reserved_listen_ports) {
+                                to_delete_netsh.push((prev.listen_addr.clone(), prev.listen_port));
+                                (alt, if alt != act.preferred_listen { Some(act.preferred_listen) } else { None })
+                            } else {
+                                continue;
+                            }
                         } else {
+                            new_conflicts.insert(act.key.clone(), ConflictRecord { pid: conflict, excluded });
                             continue;
                         }
                     } else {
-                        new_conflicts.insert(act.key.clone(), ConflictRecord { pid: conflict, excluded });
-                        continue;
+                        (prev.listen_port, prev.avoided_from)
                     }
-                } else {
-                    (prev.listen_port, prev.avoided_from)
                 }
             } else {
                 let conflict = win_snap.is_port_occupied_by_other(act.preferred_listen);
@@ -908,7 +989,14 @@ impl AppState {
                 if conflict.is_some() || excluded || reserved {
                     if act.auto_avoid {
                         match win_snap.find_free_port(act.preferred_listen, &reserved_listen_ports) {
-                            Some(alt) => (alt, Some(act.preferred_listen)),
+                            Some(alt) => (
+                                alt,
+                                if alt != act.preferred_listen {
+                                    Some(act.preferred_listen)
+                                } else {
+                                    None
+                                },
+                            ),
                             None => continue,
                         }
                     } else {
@@ -2058,6 +2146,116 @@ impl AppState {
         }
     }
 
+    pub async fn reclaim_port_after_release(&self, app: &AppHandle, port: u16) {
+        let mut latest_snap = None;
+        for _ in 0..6 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let snap = tokio::task::spawn_blocking(collect_win_net_snapshot)
+                .await
+                .unwrap_or_default();
+            let free = snap.is_port_occupied_by_other(port).is_none();
+            latest_snap = Some(snap);
+            if free {
+                break;
+            }
+        }
+        if let Some(snap) = latest_snap.as_ref() {
+            *self.cached_win_net.write().await = snap.clone();
+        }
+
+        let avoided_records: Vec<ManagedRuleRecord> = {
+            let mut guard = self.policy_store.write().await;
+            let mut removed = Vec::new();
+            guard.managed.rules.retain(|m| {
+                if m.avoided_from == Some(port) {
+                    removed.push(m.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed.is_empty() {
+                let _ = guard.save_managed();
+            }
+            removed
+        };
+
+        let mut netsh_deletes = Vec::new();
+        for rec in avoided_records {
+            match rec.transport {
+                RuleTransport::LoopbackBridge => {
+                    self.bridge.stop_bridge(rec.listen_port).await;
+                }
+                RuleTransport::Netsh => {
+                    netsh_deletes.push((rec.listen_addr, rec.listen_port));
+                }
+            }
+        }
+        if !netsh_deletes.is_empty() {
+            let _ = netsh::delete_rules_batch(&netsh_deletes).await;
+        }
+
+        if let Some(snap) = latest_snap {
+            let (rows, _, _) = tokio::task::spawn_blocking(show_all_rules)
+                .await
+                .unwrap_or_default();
+            for (la, lp, ca, cp) in rows {
+                let Ok(lp_u16) = lp.parse::<u16>() else {
+                    continue;
+                };
+                let Ok(cp_u16) = cp.parse::<u16>() else {
+                    continue;
+                };
+                if lp_u16 == port && snap.classify_port(&la, port) != WinPortState::Listening {
+                    let _ = netsh::upsert_rule(&la, port, &ca, cp_u16).await;
+                }
+            }
+        }
+
+        self.reconcile(app, true).await;
+    }
+
+    pub async fn terminate_windows_process(
+        &self,
+        app: &AppHandle,
+        pid: u32,
+        reclaim_port: Option<u16>,
+    ) -> Result<(), String> {
+        let win_snap = self.cached_win_net.read().await.clone();
+        tokio::task::spawn_blocking(move || terminate_windows_process(pid, &win_snap))
+            .await
+            .map_err(|e| e.to_string())??;
+
+        if let Some(port) = reclaim_port {
+            self.reclaim_port_after_release(app, port).await;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            self.refresh_fast_sources().await;
+            let _ = app.emit("services-updated", ());
+        }
+        Ok(())
+    }
+
+    pub async fn stop_windows_service(
+        &self,
+        app: &AppHandle,
+        service_name: String,
+        reclaim_port: Option<u16>,
+    ) -> Result<(), String> {
+        tokio::task::spawn_blocking(move || stop_windows_service(&service_name))
+            .await
+            .map_err(|e| e.to_string())??;
+
+        if let Some(port) = reclaim_port {
+            self.reclaim_port_after_release(app, port).await;
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            self.refresh_fast_sources().await;
+            let _ = app.emit("services-updated", ());
+        }
+        Ok(())
+    }
+
     pub async fn build_hub_snapshot(&self) -> HubSnapshot {
         let wsl_scan = self.cached_wsl.read().await.clone();
         let containers = self.cached_docker.read().await.clone();
@@ -2149,6 +2347,13 @@ impl AppState {
                     }
                 };
 
+            let conflict_process = conflict_pid.and_then(|pid| win_snap.process_display_label(pid));
+            let avoided_by_pid =
+                avoided_from.and_then(|orig| win_snap.is_port_occupied_by_other(orig));
+            let avoided_by_process =
+                avoided_by_pid.and_then(|pid| win_snap.process_display_label(pid));
+            let avoided_reason = avoided_from.map(|orig| compute_avoided_reason(&win_snap, orig));
+
             rules.push(PortProxyRule {
                 listen_addr: la.clone(),
                 listen_port: lp.clone(),
@@ -2164,8 +2369,12 @@ impl AppState {
                 wsl_bind,
                 win_state: win_state.to_string(),
                 conflict_pid,
+                conflict_process,
                 in_excluded_range,
                 avoided_from,
+                avoided_by_pid,
+                avoided_by_process,
+                avoided_reason,
                 pending_remove_in_secs,
                 pinned: pinned_rule_keys.contains(&(la.clone(), lp_u16)),
             });
@@ -2178,6 +2387,8 @@ impl AppState {
             let firewall_open = pr.allow_lan || fw_bitmap.is_open(pr.listen_port);
             let wsl_running = live_wsl_ports_set.contains(&pr.connect_port);
             let conflict_pid = win_snap.is_port_occupied_by_other(pr.listen_port);
+            let conflict_process =
+                conflict_pid.and_then(|pid| win_snap.process_display_label(pid));
             rules.push(PortProxyRule {
                 listen_addr: pr.listen_addr.clone(),
                 listen_port: pr.listen_port.to_string(),
@@ -2197,8 +2408,12 @@ impl AppState {
                     "closed".to_string()
                 },
                 conflict_pid,
+                conflict_process,
                 in_excluded_range: win_snap.is_in_excluded_range(pr.listen_port),
                 avoided_from: None,
+                avoided_by_pid: None,
+                avoided_by_process: None,
+                avoided_reason: None,
                 pending_remove_in_secs: None,
                 pinned: true,
             });
@@ -2218,6 +2433,11 @@ impl AppState {
                 }
                 None => (None, None, None),
             };
+            let avoided_by_pid =
+                avoided_from.and_then(|orig| win_snap.is_port_occupied_by_other(orig));
+            let avoided_by_process =
+                avoided_by_pid.and_then(|pid| win_snap.process_display_label(pid));
+            let avoided_reason = avoided_from.map(|orig| compute_avoided_reason(&win_snap, orig));
             rules.push(PortProxyRule {
                 listen_addr: b.bound_ips.first().cloned().unwrap_or_else(|| "LAN".into()),
                 listen_port: b.listen_port.to_string(),
@@ -2233,8 +2453,12 @@ impl AppState {
                 wsl_bind: "loopback".to_string(),
                 win_state: "listening".to_string(),
                 conflict_pid: None,
+                conflict_process: None,
                 in_excluded_range: win_snap.is_in_excluded_range(b.listen_port),
                 avoided_from,
+                avoided_by_pid,
+                avoided_by_process,
+                avoided_reason,
                 pending_remove_in_secs,
                 pinned: false,
             });
@@ -2369,6 +2593,14 @@ impl AppState {
                 sock.port,
             );
 
+            let conflict_process =
+                conflict_pid.and_then(|pid| win_snap.process_display_label(pid));
+            let avoided_by_pid =
+                avoided_from.and_then(|orig| win_snap.is_port_occupied_by_other(orig));
+            let avoided_by_process =
+                avoided_by_pid.and_then(|pid| win_snap.process_display_label(pid));
+            let avoided_reason = avoided_from.map(|orig| compute_avoided_reason(&win_snap, orig));
+
             services.push(DiscoveredService {
                 id: key,
                 distro: sock.distro.clone(),
@@ -2396,8 +2628,12 @@ impl AppState {
                 transport,
                 win_state,
                 conflict_pid,
+                conflict_process,
                 in_excluded_range,
                 avoided_from,
+                avoided_by_pid,
+                avoided_by_process,
+                avoided_reason,
                 pinned: pin.is_some(),
                 pinned_id: pin.map(|p| p.id.clone()),
                 pending_remove_in_secs,
@@ -2448,14 +2684,156 @@ impl AppState {
                 transport: None,
                 win_state: "closed".to_string(),
                 conflict_pid: None,
+                conflict_process: None,
                 in_excluded_range: false,
                 avoided_from: None,
+                avoided_by_pid: None,
+                avoided_by_process: None,
+                avoided_reason: None,
                 pinned: true,
                 pinned_id: Some(pin.id.clone()),
                 pending_remove_in_secs: None,
                 localhost_forwarded: false,
             });
         }
+
+        let mut wsl_wanted_ports: HashMap<u16, Vec<String>> = HashMap::new();
+        let mut avoided_ports_set: HashSet<u16> = HashSet::new();
+        let push_wanted = |map: &mut HashMap<u16, Vec<String>>, port: u16, label: String| {
+            let entry = map.entry(port).or_default();
+            if !entry.contains(&label) {
+                entry.push(label);
+            }
+        };
+
+        for svc in &services {
+            if let Some(orig) = svc.avoided_from {
+                avoided_ports_set.insert(orig);
+                push_wanted(
+                    &mut wsl_wanted_ports,
+                    orig,
+                    format!("{} (:{})", svc.service_name, svc.connect_port),
+                );
+            }
+            if svc.wsl_live {
+                let label = format!("{} (:{})", svc.service_name, svc.connect_port);
+                push_wanted(&mut wsl_wanted_ports, svc.connect_port, label.clone());
+                if let Some(lp) = svc.listen_port {
+                    if lp != svc.connect_port || svc.win_state == "port_conflict" {
+                        push_wanted(&mut wsl_wanted_ports, lp, label);
+                    }
+                }
+            }
+        }
+        for pin in &pinned {
+            if pin.visibility != ServiceVisibility::Stopped {
+                let name = if pin.alias.trim().is_empty() {
+                    &pin.service_name
+                } else {
+                    &pin.alias
+                };
+                push_wanted(
+                    &mut wsl_wanted_ports,
+                    pin.preferred_listen_port,
+                    format!("{name} (:{})", pin.connect_port),
+                );
+            }
+        }
+        for rule in &rules {
+            if let Some(orig) = rule.avoided_from {
+                avoided_ports_set.insert(orig);
+                push_wanted(
+                    &mut wsl_wanted_ports,
+                    orig,
+                    format!("Rule :{} → :{}", rule.listen_port, rule.connect_port),
+                );
+            }
+            if rule.win_state == "port_conflict" {
+                if let Ok(lp) = rule.listen_port.parse::<u16>() {
+                    push_wanted(
+                        &mut wsl_wanted_ports,
+                        lp,
+                        format!("Rule :{} → :{}", rule.listen_port, rule.connect_port),
+                    );
+                }
+            }
+        }
+
+        let mut grouped_listeners: BTreeMap<(u16, u32), (BTreeSet<String>, bool, bool)> =
+            BTreeMap::new();
+        for l in &win_snap.listeners {
+            let entry = grouped_listeners
+                .entry((l.port, l.pid))
+                .or_insert_with(|| (BTreeSet::new(), false, false));
+            entry.0.insert(l.addr.to_string());
+            entry.1 = true;
+        }
+        for l in &win_snap.listeners_v6 {
+            let entry = grouped_listeners
+                .entry((l.port, l.pid))
+                .or_insert_with(|| (BTreeSet::new(), false, false));
+            entry.0.insert(format!("[{}]", l.addr));
+            entry.2 = true;
+        }
+
+        let mut win_ports: Vec<WinOccupiedPort> = grouped_listeners
+            .into_iter()
+            .map(|((port, pid), (addrs, has_ipv4, has_ipv6))| {
+                let fallback_info = WinProcessInfo {
+                    pid,
+                    process_name: if pid == 0 {
+                        "System Idle Process".to_string()
+                    } else if pid == 4 {
+                        "System".to_string()
+                    } else {
+                        format!("PID {pid}")
+                    },
+                    exe_path: None,
+                    services: Vec::new(),
+                    owner_kind: if pid <= 4 {
+                        WinPortOwnerKind::System
+                    } else {
+                        WinPortOwnerKind::Process
+                    },
+                };
+                let info = win_snap.process_info(pid).unwrap_or(&fallback_info);
+                let is_other_owner = info.owner_kind != WinPortOwnerKind::SelfForwarder
+                    && info.owner_kind != WinPortOwnerKind::WslRelay;
+                let conflict_wsl_services = if is_other_owner {
+                    wsl_wanted_ports.get(&port).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let conflicts_with_wsl = !conflict_wsl_services.is_empty();
+                let is_avoided_port = is_other_owner && avoided_ports_set.contains(&port);
+                let can_terminate = can_terminate_process(info);
+                let can_stop_service = info.owner_kind == WinPortOwnerKind::WindowsService
+                    && info.services.iter().any(|s| s.can_stop);
+
+                WinOccupiedPort {
+                    id: format!("{port}:{pid}"),
+                    port,
+                    listen_addrs: addrs.into_iter().collect(),
+                    has_ipv4,
+                    has_ipv6,
+                    pid,
+                    process_name: info.process_name.clone(),
+                    exe_path: info.exe_path.clone(),
+                    services: info.services.clone(),
+                    owner_kind: info.owner_kind,
+                    conflicts_with_wsl,
+                    conflict_wsl_services,
+                    is_avoided_port,
+                    can_terminate,
+                    can_stop_service,
+                }
+            })
+            .collect();
+
+        win_ports.sort_by(|a, b| {
+            (!a.conflicts_with_wsl, !a.is_avoided_port, a.port, a.pid)
+                .cmp(&(!b.conflicts_with_wsl, !b.is_avoided_port, b.port, b.pid))
+        });
 
         let watcher_status = if settings.auto_forward_paused || settings.emergency_stop {
             WatcherStatus::Paused
@@ -2480,6 +2858,7 @@ impl AppState {
             lan_ips: win_snap.lan_ips,
             excluded_ranges: win_snap.excluded_ranges,
             wsl_ports,
+            win_ports,
             errors,
             debug_log,
         }
@@ -2547,10 +2926,12 @@ mod tests {
                 port: 8080,
                 pid: 4242,
             }],
+            listeners_v6: Vec::new(),
             iphlpsvc_pid: Some(100),
             self_pid: 200,
             lan_ips: vec!["192.168.1.10".to_string()],
             excluded_ranges: vec![(9000, 9010)],
+            processes: HashMap::new(),
         };
 
         assert!(check_port_availability(
@@ -2648,5 +3029,32 @@ mod tests {
             &win_snap,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn computes_avoided_reasons_and_preferred_port_freedom() {
+        let win_snap = WinNetSnapshot {
+            listeners: vec![WinTcpListener {
+                addr: Ipv4Addr::UNSPECIFIED,
+                port: 8080,
+                pid: 4242,
+            }],
+            listeners_v6: Vec::new(),
+            iphlpsvc_pid: Some(100),
+            self_pid: 200,
+            lan_ips: Vec::new(),
+            excluded_ranges: vec![(5000, 5099)],
+            processes: HashMap::new(),
+        };
+
+        assert_eq!(compute_avoided_reason(&win_snap, 5050), "excluded_range");
+        assert_eq!(compute_avoided_reason(&win_snap, 8080), "occupied");
+        assert_eq!(compute_avoided_reason(&win_snap, 3000), "reserved_by_rule");
+
+        let reserved: HashSet<u16> = [3001].into_iter().collect();
+        assert!(is_preferred_port_free(&win_snap, 3000, &reserved));
+        assert!(!is_preferred_port_free(&win_snap, 3001, &reserved));
+        assert!(!is_preferred_port_free(&win_snap, 5050, &reserved));
+        assert!(!is_preferred_port_free(&win_snap, 8080, &reserved));
     }
 }

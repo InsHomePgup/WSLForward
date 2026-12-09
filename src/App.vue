@@ -14,6 +14,7 @@ import TitleBar from './components/TitleBar.vue'
 import ToastContainer from './components/ToastContainer.vue'
 import TrayPopoverView from './components/TrayPopoverView.vue'
 import UpdateDialog from './components/UpdateDialog.vue'
+import WindowsPortsView from './components/WindowsPortsView.vue'
 import { useFont } from './composables/useFont'
 import { useForwardStore } from './composables/useForwardStore'
 import { useTheme } from './composables/useTheme'
@@ -144,6 +145,7 @@ onUnmounted(() => {
             @open-add-rule="openAddRule"
             @open-add-policy="openAddPolicy"
           />
+          <WindowsPortsView v-else-if="store.activeNav.value === 'win_ports'" />
           <DockerView v-else-if="activeCustomPanel === 'docker'" />
           <ServicesView
             v-else-if="customPanelMeta"

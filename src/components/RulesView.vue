@@ -892,12 +892,19 @@ function resetFilters() {
                       :{{ row.rule.connect_port }}
                     </span>
 
-                    <span
+                    <button
                       v-if="row.rule.avoided_from !== null"
-                      class="text-[10px] text-md-on-warning-container font-sans font-semibold px-2 py-0.5 rounded-full bg-md-warning-container"
+                      type="button"
+                      class="text-[10px] text-md-on-warning-container font-sans font-semibold px-2 py-0.5 rounded-full bg-md-warning-container inline-flex gap-1 cursor-pointer items-center hover:brightness-95"
+                      :title="row.rule.avoided_reason === 'excluded_range' ? formatMsg(t.avoidedByExcludedLabel, { port: row.rule.avoided_from }) : row.rule.avoided_reason === 'reserved_by_rule' ? formatMsg(t.avoidedByRuleLabel, { port: row.rule.avoided_from }) : row.rule.avoided_by_process && row.rule.avoided_by_pid !== null ? formatMsg(t.avoidedByProcessPidLabel, { port: row.rule.avoided_from, name: row.rule.avoided_by_process, pid: row.rule.avoided_by_pid }) : t.inspectOccupier"
+                      @click.stop="row.rule.avoided_reason === 'excluded_range' ? store.inspectWindowsExcludedPort(row.rule.avoided_from) : store.inspectWindowsPort(row.rule.avoided_from)"
                     >
-                      {{ formatMsg(t.avoidedFrom, { from: row.rule.avoided_from, to: row.rule.listen_port }) }}
-                    </span>
+                      <span>{{ formatMsg(t.avoidedFrom, { from: row.rule.avoided_from, to: row.rule.listen_port }) }}</span>
+                      <span v-if="row.rule.avoided_reason === 'excluded_range'" class="opacity-85">· {{ t.excludedRangeLabel }}</span>
+                      <span v-else-if="row.rule.avoided_reason === 'reserved_by_rule'" class="opacity-85">· {{ formatMsg(t.avoidedByRuleLabel, { port: row.rule.avoided_from }) }}</span>
+                      <span v-else-if="row.rule.avoided_by_process" class="opacity-85">· {{ row.rule.avoided_by_process }}</span>
+                      <span v-if="row.rule.avoided_by_pid !== null || row.rule.avoided_reason === 'excluded_range'" class="i-material-symbols-open-in-new-rounded text-[11px]" />
+                    </button>
 
                     <span
                       v-if="isOutdated(row.rule)"
@@ -923,17 +930,31 @@ function resetFilters() {
 
                 <td class="px-3 py-3">
                   <div class="flex flex-wrap gap-1.5 items-center">
+                    <button
+                      v-if="row.rule.win_state === 'port_conflict'"
+                      type="button"
+                      class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container inline-flex gap-1 cursor-pointer whitespace-nowrap items-center hover:brightness-95"
+                      :title="row.rule.conflict_pid !== null ? (row.rule.conflict_process ? formatMsg(t.conflictProcessPidLabel, { name: row.rule.conflict_process, pid: row.rule.conflict_pid }) : formatMsg(t.conflictPidLabel, { pid: row.rule.conflict_pid })) : ''"
+                      @click.stop="store.inspectWindowsPort(Number(row.rule.listen_port))"
+                    >
+                      <span class="rounded-full bg-current h-1.5 w-1.5" />
+                      {{
+                        row.rule.conflict_process && row.rule.conflict_pid !== null
+                          ? `${t.statusWin} · ${row.rule.conflict_process} (${row.rule.conflict_pid})`
+                          : `${t.statusWin} · PID ${row.rule.conflict_pid}`
+                      }}
+                      <span class="i-material-symbols-open-in-new-rounded text-[11px]" />
+                    </button>
                     <span
+                      v-else
                       class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 whitespace-nowrap items-center"
                       :class="row.rule.win_state === 'listening'
                         ? 'bg-md-success-container text-md-on-success-container'
-                        : row.rule.win_state === 'port_conflict'
-                          ? 'bg-md-warning-container text-md-on-warning-container'
-                          : 'bg-md-error-container text-md-on-error-container'"
-                      :title="row.rule.conflict_pid !== null ? formatMsg(t.conflictPidLabel, { pid: row.rule.conflict_pid }) : row.rule.in_excluded_range ? t.excludedRangeLabel : ''"
+                        : 'bg-md-error-container text-md-on-error-container'"
+                      :title="row.rule.in_excluded_range ? t.excludedRangeLabel : ''"
                     >
                       <span class="rounded-full bg-current h-1.5 w-1.5" />
-                      {{ t.statusWin }} · {{ row.rule.win_state === 'listening' ? t.statusOpen : row.rule.win_state === 'port_conflict' ? `PID ${row.rule.conflict_pid}` : t.statusClosed }}
+                      {{ t.statusWin }} · {{ row.rule.win_state === 'listening' ? t.statusOpen : t.statusClosed }}
                     </span>
 
                     <span
@@ -1279,16 +1300,30 @@ function resetFilters() {
             </div>
 
             <div class="flex flex-wrap gap-1.5 items-center">
+              <button
+                v-if="row.rule.win_state === 'port_conflict'"
+                type="button"
+                class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container inline-flex gap-1 cursor-pointer items-center hover:brightness-95"
+                :title="row.rule.conflict_pid !== null ? (row.rule.conflict_process ? formatMsg(t.conflictProcessPidLabel, { name: row.rule.conflict_process, pid: row.rule.conflict_pid }) : formatMsg(t.conflictPidLabel, { pid: row.rule.conflict_pid })) : ''"
+                @click.stop="store.inspectWindowsPort(Number(row.rule.listen_port))"
+              >
+                <span class="rounded-full bg-current h-1.5 w-1.5" />
+                {{
+                  row.rule.conflict_process && row.rule.conflict_pid !== null
+                    ? `${t.statusWin} · ${row.rule.conflict_process} (${row.rule.conflict_pid})`
+                    : `${t.statusWin} · PID ${row.rule.conflict_pid}`
+                }}
+                <span class="i-material-symbols-open-in-new-rounded text-[11px]" />
+              </button>
               <span
+                v-else
                 class="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex gap-1 items-center"
                 :class="row.rule.win_state === 'listening'
                   ? 'bg-md-success-container text-md-on-success-container'
-                  : row.rule.win_state === 'port_conflict'
-                    ? 'bg-md-warning-container text-md-on-warning-container'
-                    : 'bg-md-error-container text-md-on-error-container'"
+                  : 'bg-md-error-container text-md-on-error-container'"
               >
                 <span class="rounded-full bg-current h-1.5 w-1.5" />
-                {{ t.statusWin }} · {{ row.rule.win_state === 'listening' ? t.statusOpen : row.rule.win_state === 'port_conflict' ? `PID ${row.rule.conflict_pid}` : t.statusClosed }}
+                {{ t.statusWin }} · {{ row.rule.win_state === 'listening' ? t.statusOpen : t.statusClosed }}
               </span>
 
               <span
@@ -1329,12 +1364,19 @@ function resetFilters() {
                 127.0.0.1
               </span>
 
-              <span
+              <button
                 v-if="row.rule.avoided_from !== null"
-                class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container"
+                type="button"
+                class="text-[10px] text-md-on-warning-container font-semibold px-2 py-0.5 rounded-full bg-md-warning-container inline-flex gap-1 cursor-pointer items-center hover:brightness-95"
+                :title="row.rule.avoided_reason === 'excluded_range' ? formatMsg(t.avoidedByExcludedLabel, { port: row.rule.avoided_from }) : row.rule.avoided_reason === 'reserved_by_rule' ? formatMsg(t.avoidedByRuleLabel, { port: row.rule.avoided_from }) : row.rule.avoided_by_process && row.rule.avoided_by_pid !== null ? formatMsg(t.avoidedByProcessPidLabel, { port: row.rule.avoided_from, name: row.rule.avoided_by_process, pid: row.rule.avoided_by_pid }) : t.inspectOccupier"
+                @click.stop="row.rule.avoided_reason === 'excluded_range' ? store.inspectWindowsExcludedPort(row.rule.avoided_from) : store.inspectWindowsPort(row.rule.avoided_from)"
               >
-                {{ formatMsg(t.avoidedFrom, { from: row.rule.avoided_from, to: row.rule.listen_port }) }}
-              </span>
+                <span>{{ formatMsg(t.avoidedFrom, { from: row.rule.avoided_from, to: row.rule.listen_port }) }}</span>
+                <span v-if="row.rule.avoided_reason === 'excluded_range'" class="opacity-85">· {{ t.excludedRangeLabel }}</span>
+                <span v-else-if="row.rule.avoided_reason === 'reserved_by_rule'" class="opacity-85">· {{ formatMsg(t.avoidedByRuleLabel, { port: row.rule.avoided_from }) }}</span>
+                <span v-else-if="row.rule.avoided_by_process" class="opacity-85">· {{ row.rule.avoided_by_process }}</span>
+                <span v-if="row.rule.avoided_by_pid !== null || row.rule.avoided_reason === 'excluded_range'" class="i-material-symbols-open-in-new-rounded text-[11px]" />
+              </button>
 
               <span
                 v-if="isOutdated(row.rule)"

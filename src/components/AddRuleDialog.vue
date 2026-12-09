@@ -464,7 +464,15 @@ async function handleSubmit() {
                 {{ formatMsg(t.portConflictRule, { port: parsedSingleListenPort }) }}
               </span>
               <span v-else-if="preview.occupied_ports.length > 0" class="font-semibold">
-                {{ formatMsg(t.portConflictPid, { port: parsedSingleListenPort, pid: preview.occupied_ports[0][1] }) }}
+                {{
+                  preview.occupied_details?.[0]?.process_name
+                    ? formatMsg(t.portConflictProcessPid, {
+                      port: parsedSingleListenPort,
+                      name: preview.occupied_details[0].process_name,
+                      pid: preview.occupied_details[0].pid,
+                    })
+                    : formatMsg(t.portConflictPid, { port: parsedSingleListenPort, pid: preview.occupied_ports[0][1] })
+                }}
               </span>
               <span v-else-if="preview.excluded_ports.length > 0" class="font-semibold">
                 {{ formatMsg(t.portConflictExcluded, { port: parsedSingleListenPort }) }}

@@ -3,9 +3,42 @@ export type PolicyMatchType = 'port_range' | 'process' | 'docker_project' | 'dis
 export type RuleSource = 'manual' | 'auto'
 export type RuleTransport = 'netsh' | 'loopback_bridge'
 export type WinPortState = 'listening' | 'port_conflict' | 'closed'
+export type AvoidedReason = 'occupied' | 'excluded_range' | 'reserved_by_rule'
 export type WatcherStatus = 'running' | 'sleeping' | 'paused'
 export type ServiceCategory = 'frontend' | 'docker' | 'backend' | 'database' | 'ai_tools' | 'other'
 export type CloseBehavior = 'direct_exit' | 'minimize_to_tray'
+
+export type WinPortOwnerKind = 'self_forwarder' | 'wsl_relay' | 'windows_service' | 'system' | 'process'
+
+export interface WinServiceInfo {
+  name: string
+  display_name: string
+  can_stop: boolean
+}
+
+export interface WinOccupiedPort {
+  id: string
+  port: number
+  listen_addrs: string[]
+  has_ipv4: boolean
+  has_ipv6: boolean
+  pid: number
+  process_name: string
+  exe_path: string | null
+  services: WinServiceInfo[]
+  owner_kind: WinPortOwnerKind
+  conflicts_with_wsl: boolean
+  conflict_wsl_services: string[]
+  is_avoided_port: boolean
+  can_terminate: boolean
+  can_stop_service: boolean
+}
+
+export interface OccupiedPortDetail {
+  port: number
+  pid: number
+  process_name: string | null
+}
 
 export interface DockerMatch {
   name: string
@@ -30,8 +63,12 @@ export interface PortProxyRule {
   wsl_bind: string
   win_state: WinPortState
   conflict_pid: number | null
+  conflict_process: string | null
   in_excluded_range: boolean
   avoided_from: number | null
+  avoided_by_pid: number | null
+  avoided_by_process: string | null
+  avoided_reason: AvoidedReason | null
   pending_remove_in_secs: number | null
   pinned: boolean
 }
@@ -88,8 +125,12 @@ export interface DiscoveredService {
   transport: RuleTransport | null
   win_state: WinPortState
   conflict_pid: number | null
+  conflict_process: string | null
   in_excluded_range: boolean
   avoided_from: number | null
+  avoided_by_pid: number | null
+  avoided_by_process: string | null
+  avoided_reason: AvoidedReason | null
   pinned: boolean
   pinned_id: string | null
   pending_remove_in_secs: number | null
@@ -162,6 +203,7 @@ export interface BatchPreview {
   pairs: [number, number][]
   existing_conflicts: number[]
   occupied_ports: [number, number][]
+  occupied_details: OccupiedPortDetail[]
   excluded_ports: number[]
 }
 
@@ -182,6 +224,7 @@ export interface HubSnapshot {
   lan_ips: string[]
   excluded_ranges: [number, number][]
   wsl_ports: number[]
+  win_ports: WinOccupiedPort[]
   errors: string[]
   debug_log: string[]
 }
@@ -204,7 +247,7 @@ export interface SyncSummary {
 }
 
 export type CustomPanelId = 'vite' | 'docker' | 'frontend' | 'backend' | 'database' | 'ai_tools'
-export type NavTab = 'rules' | 'services' | 'policies' | 'console' | 'settings' | `panel:${CustomPanelId}`
+export type NavTab = 'rules' | 'services' | 'win_ports' | 'policies' | 'console' | 'settings' | `panel:${CustomPanelId}`
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error'
 
